@@ -1,24 +1,43 @@
-# 星笺
+# 千笔 · QianBi
 
-**让文字，带一点星光。**
+**一字千面，笔笔不同。**
 
-把想说的话，写成一页有温度的纸笺。星笺是一款本地手写图片生成器，将文字化作手写模样，陪你写一封信、留一段诗，也收藏日常里微小而明亮的心事。
+千笔是一款本地手写图片生成器。选择字体和纸张，输入文字，实时预览排版。你可以调整每个字的大小、位置和笔画变化，给信纸、表格或 PDF 页面添上自然的手写笔迹。保存预设后，下一次可以沿用这套排版。
 
-选一张喜欢的纸，挑一种合心意的笔迹，再慢慢调整字句之间的距离。星笺提供实时预览、字体与纸张选择、墨色和排版调整，让一句问候、一段摘抄或一篇日记，成为可以保存、分享的图片。喜欢的排版也能存成预设，留给下一次落笔。
+文字与图像处理均在本地完成。仓库提供 Rust 原生版和 Python / PyQt6 版，两版均支持桌面、CLI 和本地 MCP。
 
-文字和图像处理均在本地完成，无需 API Key。仓库提供纯 Rust 原生版和 Python / PyQt6 版，每个版本的 GUI、CLI 和本地 MCP 共用各自的渲染核心。仓库与开发工具继续使用 `HandwritingGenerator` / `handwriting-generator` 标识。
+**[下载 Windows x64 免安装版](https://github.com/meii429/QianBi/releases/latest/download/QianBi-Windows-x64.zip)** · [版本说明](https://github.com/meii429/QianBi/releases) · [从源码运行](#纯-rust-原生版)
 
-![星笺手写效果](./img_1.png)
+解压后双击 `千笔.exe` 即可开始书写。程序自带 9 款字体和多种纸张。试试在「内容」中输入「春春春春」，打开「笔迹」并点击「自然笔迹」，再点「换一组」对比每个字的变化。
 
-## 新项目：星笺 Starclip
+![千笔夜间模式下在 PDF 第 2 页书写](docs/images/qianbi-pdf.png)
 
-我们正在开发 [星笺 Starclip](https://github.com/cpython666/starclip)，将剪贴历史、搜索、星标分组、代码收藏和图片卡片制作整合到一个本地工作台中。
+## 导入 PDF 背景
 
-Starclip 的「星绘坊 → 月光笺」已接入本项目的手写图片生成功能：可将文字或剪贴记录制作成手写纸笺，选择内置字体与纸张，调整字号、墨色和留白，自动预览并导出 PNG。
+在「纸张」中点击「导入背景图片或 PDF…」，打开 PDF 后默认显示第 1 页。多页文档可用「上一页」「下一页」切换，也可以直接输入页码。调整文字位置后，导出为 PNG、JPEG 或 WebP，成品是当前页和手写文字合成的一张图片。
 
-目前通过本地 CLI 复用本仓库的 Rust 渲染器。先安装或构建下方的 Rust 版，再在 Starclip 中选择星笺应用；Starclip 安装包尚未捆绑渲染器和字体。需要直接拖字定位、复制图片或完整排版预设时，可继续使用本项目的独立编辑器。
+两版都按 144 DPI 将所选页绘制到白底，单边超过 8192 像素或总计超过 3200 万像素时等比缩小。预设保存 PDF 路径和页码，重新打开时需要原文件。CLI 使用 `--background paper.pdf --pdf-page 2`，MCP 的 `options` 和 JSON 预设使用 `bg_path` 和 `pdf_page`，页码从 1 开始。
 
-详细用法见 [Starclip 星绘坊说明](https://github.com/cpython666/starclip#星绘坊)。早期 `v0.1.0-alpha.1` 发布包尚不包含星绘坊，请以当前源码说明为准。
+## 夜间模式和手写变化
+
+两个桌面版都可以在顶栏切换「夜间模式」。编辑器和画布底色随主题切换，预览纸张与导出图片使用所选纸色和墨色。
+
+- 在「排版」中调整水平、垂直偏移。正值向右、向下，负值向左、向上。边距决定文字框的位置，偏移用于在框内对齐纸张格线，超出框的部分会裁切。
+- 打开「笔迹」，点击「自然笔迹」，即可应用字号 ±6%、水平 ±1 px、垂直 ±2 px、笔画偏移 3%。四项可以单独调整，换行仍按基础字号和字距计算。
+- 单独调高「笔画偏移」，试着输入「春春春春」。每次出现的字都有独立的局部变形，相邻轮廓点一起移动，让同一个字的笔画产生差异。算法依据字形轮廓或像素模拟笔画变化，字体无需提供笔顺数据。
+- 「换一组」更换随机种子，「重置」清零四项变化和种子。保存预设会记录这些参数，同一版本中使用相同的文字、字体、参数和种子可以复现笔迹。默认值和旧预设的随机强度均为 0。
+
+![同一个字在原始字体、仅启用笔画偏移和自然笔迹下的效果](docs/images/handwriting.png)
+
+两版命令行使用下列整数选项，JSON 预设和 MCP 的 `options` 使用对应字段。
+
+| 命令行 | 预设字段 | 范围 |
+| --- | --- | --- |
+| `--offset-x` / `--offset-y` | `offset_x` / `offset_y` | −8192 至 8192 px |
+| `--size-jitter` | `size_jitter` | 0 至 30%，逐字缩放 |
+| `--jitter-x` / `--jitter-y` | `jitter_x` / `jitter_y` | 0 至 50 px，逐字浮动 |
+| `--stroke-jitter` | `stroke_jitter` | 0 至 10%，以字号为基准 |
+| `--seed` | `seed` | 0 至 2147483647 |
 
 ## 纯 Rust 原生版
 
@@ -60,9 +79,9 @@ python -m venv .venv
 
 ## 桌面使用
 
-- 窗口与顶部品牌区显示「星笺」及标语「让文字，带一点星光。」；点击「关于星笺」可阅读产品介绍。
-- 顶部固定显示预设与导出操作；左侧分为「内容 / 排版 / 纸张」，可拖动中间分隔条调整画布空间。
-- 统一浅色界面，使用系统 UI 字体；Qt 6 自动适配 Retina 与 Windows 显示缩放，文件选择仍使用系统原生对话框。
+- 点击「关于千笔」可阅读产品介绍。
+- 顶部固定显示预设与导出操作；左侧分为「内容 / 排版 / 纸张 / 笔迹」，可拖动中间分隔条调整画布空间。
+- 编辑器支持日间和夜间模式，使用系统 UI 字体；Qt 6 自动适配 Retina 与 Windows 显示缩放，文件选择仍使用系统原生对话框。
 - 输入文字，选择背景、内置字体或导入 TTF / OTF / TTC 字体。
 - 调整边距、文字区域、字号、字重、字距、行距和墨色。输入与滑块更新有 120 ms 防抖。
 - 保存 / 打开 JSON 预设，保留文字、资源路径和排版参数。
@@ -83,6 +102,12 @@ uv run python cli.py assets
 
 # 直接生成
 uv run python cli.py render --text '你好，世界！' --output outputs/hello.png
+
+# 在 PDF 的第 2 页上书写
+uv run python cli.py render --background paper.pdf --pdf-page 2 --text '春日随笔' --output outputs/page2.png
+
+# 逐字随机变化，保存可复现的笔迹
+uv run python cli.py render --text '春春春春' --offset-x 3 --offset-y 4 --size-jitter 6 --jitter-x 1 --jitter-y 2 --stroke-jitter 3 --seed 42 --output outputs/spring.png --save-preset outputs/spring.json
 
 # 从 UTF-8 文件生成，同时保存预设
 uv run python cli.py render --text-file letter.txt --font 'fonts/hand.ttf' --background bgs/letter.png --font-size 24 --color '#24324a' --x 80 --y 80 --width 560 --height 850 --letter-spacing 0.1 --line-spacing 1.4 --output outputs/letter.png --save-preset outputs/letter.json
@@ -122,7 +147,7 @@ Codex 可以在项目 `.codex/config.toml` 中配置本地服务，填入本机�
 [mcp_servers.handwriting]
 command = "/absolute/path/to/uv"
 args = ["run", "--frozen", "--extra", "mcp", "python", "mcp_server.py"]
-cwd = "/absolute/path/to/HandwritingGenerator"
+cwd = "/absolute/path/to/QianBi"
 startup_timeout_sec = 30
 ```
 
@@ -167,11 +192,15 @@ uv run --no-sync pyinstaller main.spec
 
 | 系统 | 打开方式 |
 | --- | --- |
-| macOS | 双击 `dist/星笺.app` |
-| Windows | 打开 `dist/星笺/星笺.exe`；分发时保留整个目录 |
+| macOS | 双击 `dist/千笔.app` |
+| Windows | 打开 `dist/千笔/千笔.exe`；分发时保留整个目录 |
 
 macOS 产物对应构建机器的 CPU 架构；目前不生成跨架构 universal 应用，也未做 Developer ID 签名或公证。
 
 `.github/workflows/check.yml` 在 macOS 和 Windows runner 上安装锁定依赖，执行静态检查、无界面回归测试和打包，再提供带系统与架构名称的下载归档。macOS 用 tar 保留应用可执行权限与符号链接。可在 GitHub Actions 手动触发，也会在主分支、`codex/pure-rust` 分支推送与 PR 时运行。
 
-当前开发机可实际验证 macOS；Windows 是否通过需以对应 Actions 运行结果和目标机器测试为准。
+## 项目来源与许可
+
+千笔基于 [cpython666/HandwritingGenerator](https://github.com/cpython666/HandwritingGenerator) 开发，继承了原项目的提交历史和 CodeFly 的版权声明。项目代码采用 [MIT 许可证](LICENSE)。感谢原项目作者和贡献者。
+
+上游作者的另一个项目 [星笺 Starclip](https://github.com/cpython666/starclip#星绘坊) 在「星绘坊 → 月光笺」中通过本地 CLI 调用手写渲染器。有关该集成的安装与使用说明，请参阅 Starclip 项目。

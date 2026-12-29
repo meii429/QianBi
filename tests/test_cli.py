@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PyQt6.QtGui import QImage
+from PyQt6.QtGui import QColor, QImage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +31,20 @@ class CLITests(unittest.TestCase):
                 "-",
                 "--output",
                 str(output),
+                "--offset-x",
+                "-3",
+                "--offset-y",
+                "2",
+                "--size-jitter",
+                "6",
+                "--jitter-x",
+                "1",
+                "--jitter-y",
+                "2",
+                "--stroke-jitter",
+                "3",
+                "--seed",
+                "42",
                 "--save-preset",
                 str(preset),
                 cwd=directory,
@@ -40,6 +54,10 @@ class CLITests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["path"], str(output.resolve()))
             self.assertEqual(
                 (QImage(str(output)).width(), QImage(str(output)).height()), (724, 1024)
+            )
+            params = json.loads(preset.read_text(encoding="utf-8"))
+            self.assertEqual(
+                (params["offset_x"], params["stroke_jitter"], params["seed"]), (-3, 3, 42)
             )
             initial = output.read_bytes()
             blocked = self.run_cli(
@@ -65,6 +83,35 @@ class CLITests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(output.exists())
+
+    def test_pdf_page_option_is_saved_in_preset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_path = root / "paper.pdf"
+            pdf_path.write_bytes((Path(__file__).parent / "fixtures/two-pages.pdf").read_bytes())
+            output = root / "page-two.png"
+            preset = root / "layout.json"
+            result = self.run_cli(
+                "render",
+                "--text",
+                "千笔",
+                "--background",
+                str(pdf_path),
+                "--pdf-page",
+                "2",
+                "--output",
+                str(output),
+                "--save-preset",
+                str(preset),
+                cwd=directory,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            image = QImage(str(output))
+            self.assertEqual(
+                image.pixelColor(image.width() // 2, image.height() // 2), QColor("blue")
+            )
+            self.assertEqual(json.loads(preset.read_text(encoding="utf-8"))["pdf_page"], 2)
+            self.assertIn("千笔", self.run_cli("--help").stdout)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Pixel, Rgba, R
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::assets;
+use crate::{assets, pdf};
 
 pub const MAX_DIMENSION: u32 = 8192;
 pub const MAX_PIXELS: u64 = 32_000_000;
@@ -28,6 +28,8 @@ const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
 pub struct RenderConfig {
     pub text: String,
     pub bg_path: String,
+    /// One-based page number for a PDF background.
+    pub pdf_page: u32,
     pub font_path: String,
     pub font_size: u32,
     pub font_color: String,
@@ -38,6 +40,18 @@ pub struct RenderConfig {
     pub line_spacing: f32,
     pub rect_width: u32,
     pub rect_height: u32,
+    /// Moves glyphs within the unchanged text clipping rectangle.
+    pub offset_x: i32,
+    pub offset_y: i32,
+    /// Per-glyph size variation as a percentage of the base size.
+    pub size_jitter: u32,
+    /// Per-glyph positional variation in exported pixels.
+    pub jitter_x: u32,
+    pub jitter_y: u32,
+    /// Smooth per-glyph raster deformation as a percentage of the em size.
+    pub stroke_jitter: u32,
+    /// Stable variation seed shared by preview and export.
+    pub seed: u32,
 }
 
 impl Default for RenderConfig {
@@ -45,6 +59,7 @@ impl Default for RenderConfig {
         Self {
             text: String::new(),
             bg_path: "builtin:bgs/letter.png".into(),
+            pdf_page: 1,
             font_path: "builtin:fonts/hand.ttf".into(),
             font_size: 24,
             font_color: "#202020".into(),
@@ -55,6 +70,13 @@ impl Default for RenderConfig {
             line_spacing: 1.4,
             rect_width: 560,
             rect_height: 850,
+            offset_x: 0,
+            offset_y: 0,
+            size_jitter: 0,
+            jitter_x: 0,
+            jitter_y: 0,
+            stroke_jitter: 0,
+            seed: 0,
         }
     }
 }
@@ -65,6 +87,7 @@ impl RenderConfig {
             self.text.chars().count() <= MAX_TEXT_LENGTH,
             "正文最多 {MAX_TEXT_LENGTH} 字符"
         );
+        ensure!(self.pdf_page >= 1, "PDF 页码从 1 开始");
         ensure!((1..=200).contains(&self.font_size), "字号应为 1–200 pt");
         ensure!((100..=900).contains(&self.font_weight), "字重应为 100–900");
         ensure!(
@@ -76,6 +99,17 @@ impl RenderConfig {
                 && (1..=MAX_DIMENSION).contains(&self.rect_height),
             "文字区域宽高应为 1–{MAX_DIMENSION} px"
         );
+        ensure!(
+            (-8192..=8192).contains(&self.offset_x) && (-8192..=8192).contains(&self.offset_y),
+            "文字偏移应为 −8192–8192 px"
+        );
+        ensure!(self.size_jitter <= 30, "字号随机范围应为 0–30%");
+        ensure!(
+            self.jitter_x <= 50 && self.jitter_y <= 50,
+            "位置随机范围应为 0–50 px"
+        );
+        ensure!(self.stroke_jitter <= 10, "笔画随机范围应为 0–10%");
+        ensure!(self.seed <= 2_147_483_647, "随机种子应为 0–2147483647");
         ensure!(
             self.font_spacing.is_finite() && (-1.0..=2.0).contains(&self.font_spacing),
             "字距应为 -1–2 em"
@@ -139,7 +173,6 @@ struct LoadedFont {
     key: AssetKey,
     bytes: Vec<u8>,
     font: Font,
-    bitmap_size: u32,
     bitmaps: BitmapCache,
 }
 
@@ -193,7 +226,7 @@ struct CachedText {
 #[derive(Default)]
 pub struct Renderer {
     font: Option<LoadedFont>,
-    background: Option<(AssetKey, Arc<RgbaImage>)>,
+    background: Option<(AssetKey, u32, Arc<RgbaImage>)>,
     text: Option<CachedText>,
 }
 
@@ -224,7 +257,21 @@ pub fn parse_solid_paper(path: &str) -> Result<Option<SolidPaper>> {
     Ok(Some((parse_color(parts[0])?, width, height)))
 }
 
-fn load_background(path: &str) -> Result<RgbaImage> {
+pub fn is_pdf(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn pdf_page_count(path: &str) -> Result<u32> {
+    let key = asset_key(path)?;
+    pdf::page_count(Path::new(&key.0))
+}
+
+fn load_background(path: &str, page: u32) -> Result<RgbaImage> {
+    if is_pdf(path) {
+        return pdf::render(&expand_home(path), page);
+    }
     if let Some((color, width, height)) = parse_solid_paper(path)? {
         return Ok(RgbaImage::from_pixel(width, height, Rgba(color)));
     }
@@ -238,7 +285,7 @@ fn load_background(path: &str) -> Result<RgbaImage> {
     reader.limits(limits);
     let mut decoder = reader
         .into_decoder()
-        .context("无法解码背景（支持 PNG、JPEG、WebP）")?;
+        .context("无法解码背景（支持 PNG、JPEG、WebP、PDF）")?;
     let (width, height) = decoder.dimensions();
     validate_dimensions(width, height)?;
     let orientation = decoder.orientation()?;
@@ -258,11 +305,12 @@ impl Renderer {
         if self
             .background
             .as_ref()
-            .is_none_or(|(key, _)| *key != bg_key)
+            .is_none_or(|(key, page, _)| *key != bg_key || *page != config.pdf_page)
         {
-            self.background = Some((bg_key, Arc::new(load_background(&config.bg_path)?)));
+            let image = load_background(&config.bg_path, config.pdf_page)?;
+            self.background = Some((bg_key, config.pdf_page, Arc::new(image)));
         }
-        let background = Arc::clone(&self.background.as_ref().unwrap().1);
+        let background = Arc::clone(&self.background.as_ref().unwrap().2);
         let dimensions = (
             config.rect_width.min(background.width()),
             config.rect_height.min(background.height()),
@@ -273,6 +321,7 @@ impl Renderer {
         local.x = 0;
         local.y = 0;
         local.bg_path.clear();
+        local.pdf_page = 1;
         if config.text.is_empty() {
             if self
                 .text
@@ -300,7 +349,6 @@ impl Renderer {
                 key: font_key,
                 bytes,
                 font,
-                bitmap_size: config.font_size,
                 bitmaps: HashMap::new(),
             });
             self.text = None;
@@ -314,10 +362,6 @@ impl Renderer {
             }
         }
         let loaded = self.font.as_mut().unwrap();
-        if loaded.bitmap_size != config.font_size {
-            loaded.bitmaps.clear();
-            loaded.bitmap_size = config.font_size;
-        }
         let mut image = RgbaImage::new(dimensions.0, dimensions.1);
         let face = rustybuzz::Face::from_slice(&loaded.bytes, 0).context("无法读取字体轮廓")?;
         let px = config.font_size as f32 * 96.0 / 72.0;
@@ -328,13 +372,17 @@ impl Renderer {
         let line_height = metrics.new_line_size * config.line_spacing;
         let color = parse_color(&config.font_color)?;
         let mut baseline = metrics.ascent;
-        let bottom = image.height();
+        // An upward offset or jitter can bring later lines into the clip.
+        let vertical_margin = px * (config.size_jitter + config.stroke_jitter) as f32 / 100.0
+            + config.jitter_y as f32;
+        let bottom = image.height() as f32 - config.offset_y as f32 + vertical_margin;
         let mut ink_extent = (1, 1);
         let text = config
             .text
             .replace("\r\n", "\n")
             .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
             .replace('\t', "    ");
+        let mut text_offset = 0_u32;
         'paragraphs: for paragraph in text.split('\n') {
             for line in wrap_lines(
                 paragraph,
@@ -343,22 +391,29 @@ impl Renderer {
                 config.font_spacing,
                 config.rect_width as f32,
             ) {
-                if baseline - metrics.ascent >= bottom as f32 {
+                if baseline - metrics.ascent >= bottom {
                     break 'paragraphs;
                 }
-                draw_line(
-                    &mut image,
-                    &loaded.font,
-                    &face,
-                    &line,
-                    baseline,
-                    &local,
-                    color,
-                    &mut loaded.bitmaps,
-                    &mut ink_extent,
-                );
+                let line_bottom =
+                    baseline + config.offset_y as f32 - metrics.descent + vertical_margin;
+                if config.offset_y >= 0 || line_bottom >= 0.0 {
+                    draw_line(
+                        &mut image,
+                        &loaded.font,
+                        &face,
+                        &line,
+                        baseline,
+                        &local,
+                        color,
+                        &mut loaded.bitmaps,
+                        &mut ink_extent,
+                        text_offset,
+                    );
+                }
                 baseline += line_height;
+                text_offset += line.len() as u32;
             }
+            text_offset += 1; // paragraph separator
         }
         // Preserve the local origin, but avoid uploading/compositing unused
         // trailing paper-sized transparent margins for a short note.
@@ -459,7 +514,8 @@ fn wrap_lines(
     lines
 }
 
-type BitmapCache = HashMap<u16, (Metrics, Vec<u8>)>;
+// The cached raster is shared across positions, seeds and stroke variations.
+type BitmapCache = HashMap<(u16, u32), (Metrics, Vec<u8>)>;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_line(
@@ -472,48 +528,99 @@ fn draw_line(
     color: [u8; 4],
     cache: &mut BitmapCache,
     ink_extent: &mut (u32, u32),
+    text_offset: u32,
 ) {
     let px = config.font_size as f32 * 96.0 / 72.0;
     let scale = px / face.units_per_em() as f32;
     let shaped = shape(text, face, config.font_spacing);
-    let mut pen = config.x as f32;
+    let mut pen = 0.0;
     let mut previous_cluster = None;
     let bold =
         ((config.font_weight.saturating_sub(400) as f32 / 500.0) * px * 0.035).round() as i32;
+    let amplitude = px * config.stroke_jitter as f32 / 100.0;
+    let pad = amplitude.ceil() as i32;
+    // Sample deformed letters from a double-resolution raster. Round both
+    // bounds outwards, retaining the fractional origin for the area filter.
+    let density = if pad > 0 { 2 } else { 1 };
+    let raster_axis = |start: i32, length: usize| {
+        let edge = start.div_euclid(density) - pad;
+        let inset = start - edge * density;
+        let extent = (length + inset as usize).div_ceil(density as usize) + pad as usize;
+        (edge, extent, inset as f32)
+    };
     for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
         if previous_cluster.is_some_and(|cluster| cluster != info.cluster) {
             pen += config.font_spacing * px;
         }
         previous_cluster = Some(info.cluster);
+        // Use the source cluster rather than the glyph ID or visible line number:
+        // combining marks stay together and reflow does not reroll the handwriting.
+        let key = u64::from(config.seed) << 32 | u64::from(text_offset + info.cluster);
+        let size_delta = random_signed(key, 0) * config.size_jitter as f32 / 100.0;
+        let advance = position.x_advance as f32 * scale;
+        let origin_x = pen + position.x_offset as f32 * scale - advance * size_delta * 0.5
+            + random_signed(key, 1) * config.jitter_x as f32;
+        let origin_y = baseline - position.y_offset as f32 * scale
+            + px * size_delta * 0.35
+            + random_signed(key, 2) * config.jitter_y as f32;
+        pen += advance;
+
+        // Keep the original raster at zero variation. Quarter-pixel size steps
+        // bound the number of distinct rasters for repeated characters.
+        let glyph_px = if config.size_jitter == 0 {
+            px
+        } else {
+            (px * (1.0 + size_delta) * 4.0).round().max(4.0) / 4.0
+        };
         let glyph_id = info.glyph_id as u16;
-        // Bound the transient glyph cache when rendering very diverse text.
-        if cache.len() >= 512 && !cache.contains_key(&glyph_id) {
+        let raster_px = glyph_px * density as f32;
+        let cache_key = (glyph_id, raster_px.to_bits());
+        // Aim for at most 32 MiB of cached em squares, even at large sizes.
+        let cache_limit = 512.min((32.0 * 1024.0 * 1024.0 / (raster_px * raster_px)) as usize);
+        if cache.len() >= cache_limit && !cache.contains_key(&cache_key) {
             cache.clear();
         }
         let (metrics, bitmap) = cache
-            .entry(glyph_id)
-            .or_insert_with(|| font.rasterize_indexed(glyph_id, px));
-        let left = (pen + position.x_offset as f32 * scale).round() as i32 + metrics.xmin;
-        let top = (baseline - position.y_offset as f32 * scale).round() as i32
-            - metrics.ymin
-            - metrics.height as i32;
-        for row in 0..metrics.height {
+            .entry(cache_key)
+            .or_insert_with(|| font.rasterize_indexed(glyph_id, raster_px));
+        let (bearing_x, width, inset_x) = raster_axis(metrics.xmin, metrics.width);
+        let (bearing_y, height, inset_y) =
+            raster_axis(-metrics.ymin - metrics.height as i32, metrics.height);
+        let left = origin_x.round() as i32 + config.offset_x + bearing_x;
+        let top = origin_y.round() as i32 + config.offset_y + bearing_y;
+        if bitmap.is_empty()
+            || color[3] == 0
+            || left >= image.width() as i32
+            || top >= image.height() as i32
+            || left + width as i32 + bold <= 0
+            || top + height as i32 <= 0
+        {
+            continue;
+        }
+        let deformed = (pad > 0).then(|| {
+            deform_bitmap(
+                bitmap,
+                metrics,
+                (width, height),
+                (inset_x, inset_y),
+                amplitude,
+                glyph_px,
+                key,
+            )
+        });
+        let pixels = deformed.as_deref().unwrap_or(bitmap);
+        for (row, coverages) in pixels.chunks_exact(width).enumerate() {
             let y = top + row as i32;
-            if y < config.y as i32
-                || y >= (config.y + config.rect_height).min(image.height()) as i32
-            {
+            if y < 0 || y >= image.height() as i32 {
                 continue;
             }
-            for column in 0..metrics.width {
-                let coverage = bitmap[row * metrics.width + column];
-                if coverage == 0 || color[3] == 0 {
+            for (column, &coverage) in coverages.iter().enumerate() {
+                if coverage == 0 {
                     continue;
                 }
                 for shift in 0..=bold {
                     let x = left + column as i32 + shift;
-                    if x < config.x as i32
-                        || x >= (config.x + config.rect_width).min(image.width()) as i32
-                    {
+                    if x < 0 || x >= image.width() as i32 {
                         continue;
                     }
                     blend(image.get_pixel_mut(x as u32, y as u32), color, coverage);
@@ -522,8 +629,83 @@ fn draw_line(
                 }
             }
         }
-        pen += position.x_advance as f32 * scale;
     }
+}
+
+// SplitMix64 with a distinct channel for each independent variation.
+fn random_signed(key: u64, channel: u64) -> f32 {
+    let mut value = key.wrapping_add((channel + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    (value as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0
+}
+
+/// Inverse-map a 4×4 displacement field so touching strokes stay connected.
+/// Keep the grid at least one em wide even on punctuation and narrow glyphs.
+fn deform_bitmap(
+    bitmap: &[u8],
+    metrics: &Metrics,
+    (width, height): (usize, usize),
+    (inset_x, inset_y): (f32, f32),
+    amplitude: f32,
+    em: f32,
+    key: u64,
+) -> Vec<u8> {
+    let mut controls = [(0.0, 0.0); 16];
+    for (i, point) in controls.iter_mut().enumerate() {
+        let channel = 3 + i as u64 * 2;
+        *point = (
+            random_signed(key, channel) * amplitude,
+            random_signed(key, channel + 1) * amplitude,
+        );
+    }
+    let step = 3.0 / em.max(metrics.width.max(metrics.height) as f32 * 0.5);
+    let grid_axis = |coord: usize, length: usize| {
+        let centered = coord as f32 - (length - 1) as f32 * 0.5;
+        let position = (centered * step + 1.5).clamp(0.0, 3.0);
+        let cell = (position as usize).min(2);
+        (cell, position - cell as f32)
+    };
+    let mut output = vec![0_u8; width * height];
+    for y in 0..height {
+        let (row, v) = grid_axis(y, height);
+        for x in 0..width {
+            let (col, u) = grid_axis(x, width);
+            let i = row * 4 + col;
+            let top = lerp2(controls[i], controls[i + 1], u);
+            let bottom = lerp2(controls[i + 4], controls[i + 5], u);
+            let (dx, dy) = lerp2(top, bottom, v);
+            let sx = (x as f32 - dx) * 2.0 - inset_x;
+            let sy = (y as f32 - dy) * 2.0 - inset_y;
+            output[y * width + x] = sample_coverage(bitmap, metrics, sx, sy);
+        }
+    }
+    output
+}
+
+fn lerp2(a: (f32, f32), b: (f32, f32), t: f32) -> (f32, f32) {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+fn sample_coverage(bitmap: &[u8], metrics: &Metrics, x: f32, y: f32) -> u8 {
+    // Mix edge samples with transparent pixels, including the padded border.
+    let sample = |col: i32, row: i32| {
+        if (col as usize) < metrics.width && (row as usize) < metrics.height {
+            bitmap[row as usize * metrics.width + col as usize] as f32
+        } else {
+            0.0
+        }
+    };
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    // Integrate a 2×2 square starting at (x, y). A fractional start covers
+    // part of the first and last cells, and the entire one between them.
+    let row = |y| sample(x0, y) * (1.0 - tx) + sample(x0 + 1, y) + sample(x0 + 2, y) * tx;
+    let sum = row(y0) * (1.0 - ty) + row(y0 + 1) + row(y0 + 2) * ty;
+    (sum * 0.25).round() as u8
 }
 
 fn blend(destination: &mut Rgba<u8>, source: [u8; 4], coverage: u8) {
@@ -663,7 +845,7 @@ mod tests {
 
     fn sample() -> RenderConfig {
         RenderConfig {
-            text: "你好，星笺！\n  Plain <text> & spaces".into(),
+            text: "你好，千笔！\n  Plain <text> & spaces".into(),
             bg_path: "solid:#ffffff:360:240".into(),
             x: 20,
             y: 20,
@@ -747,13 +929,32 @@ mod tests {
     fn presets_round_trip_and_reject_bad_values() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("preset.json");
-        let config = sample();
+        let config = RenderConfig {
+            offset_x: -7,
+            offset_y: 10,
+            size_jitter: 4,
+            jitter_x: 1,
+            jitter_y: 2,
+            stroke_jitter: 5,
+            seed: 42,
+            ..sample()
+        };
         save_preset(&config, &path, false).unwrap();
         assert_eq!(load_preset(&path).unwrap(), config);
         assert!(save_preset(&config, &path, false).is_err());
         let invalid = directory.path().join("preset.png");
         assert!(save_preset(&config, &invalid, true).is_err());
         assert!(!invalid.exists());
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(load_preset(&path).unwrap(), RenderConfig::default());
+        for invalid in [
+            r#"{"offset_x":-8193}"#,
+            r#"{"stroke_jitter":11}"#,
+            r#"{"seed":2147483648}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_preset(&path).is_err());
+        }
         let mut bad = config;
         bad.line_spacing = f32::NAN;
         assert!(render_image(&bad).is_err());
@@ -761,7 +962,7 @@ mod tests {
         assert!(load_preset(&path).is_err());
         fs::write(&path, br#"{"surprise": true}"#).unwrap();
         assert!(load_preset(&path).is_err());
-        assert!(load_background("solid:#fff:8192:8192").is_err());
+        assert!(load_background("solid:#fff:8192:8192", 1).is_err());
     }
 
     #[test]
@@ -870,6 +1071,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_pdf_pages_updates_paper_and_reuses_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("信纸 模板.PDF");
+        fs::write(&path, include_bytes!("../../tests/fixtures/two-pages.pdf")).unwrap();
+        let mut config = sample();
+        config.bg_path = path.to_string_lossy().into_owned();
+        assert_eq!(pdf_page_count(&config.bg_path).unwrap(), 2);
+
+        let mut renderer = Renderer::default();
+        let first = renderer.render_layers(&config).unwrap();
+        assert_eq!(first.background.dimensions(), (594, 840));
+        assert_eq!(first.background[(297, 420)], Rgba([255, 0, 0, 255]));
+        config.pdf_page = 2;
+        let second = renderer.render_layers(&config).unwrap();
+        assert_eq!(second.background[(297, 420)], Rgba([0, 0, 255, 255]));
+        assert_eq!(second.background[(0, 0)], Rgba([255; 4]));
+        assert!(Arc::ptr_eq(&first.text, &second.text));
+
+        let preset = directory.path().join("paper.json");
+        save_preset(&config, &preset, false).unwrap();
+        let restored = load_preset(&preset).unwrap();
+        assert_eq!(restored.pdf_page, 2);
+        assert_eq!(
+            renderer.render(&restored).unwrap(),
+            second.composite(config.x, config.y)
+        );
+        config.pdf_page = 3;
+        assert!(renderer.render(&config).is_err());
+    }
+
+    #[test]
     fn text_cache_tracks_style_and_dimensions_but_not_paper_color() {
         let mut renderer = Renderer::default();
         let mut config = sample();
@@ -909,5 +1141,82 @@ mod tests {
         let small = renderer.render_layers(&config).unwrap();
         assert!(small.text.width() <= 16 && small.text.height() <= 20);
         assert_eq!(small.composite(0, 0).dimensions(), (16, 20));
+    }
+
+    #[test]
+    fn seeded_glyph_variation_is_repeatable_and_changes_each_effect() {
+        let mut renderer = Renderer::default();
+        let config = RenderConfig {
+            text: "同同同".into(),
+            font_spacing: 0.0,
+            ..sample()
+        };
+        let original = renderer.render(&config).unwrap();
+        for mut varied in [
+            RenderConfig {
+                size_jitter: 25,
+                ..config.clone()
+            },
+            RenderConfig {
+                jitter_x: 12,
+                jitter_y: 9,
+                ..config.clone()
+            },
+            RenderConfig {
+                stroke_jitter: 5,
+                ..config.clone()
+            },
+        ] {
+            let first = renderer.render(&varied).unwrap();
+            assert_ne!(first, original);
+            varied.seed = 1;
+            assert_ne!(first, renderer.render(&varied).unwrap());
+            varied.seed = 0;
+            assert_eq!(first, renderer.render(&varied).unwrap());
+        }
+
+        // With a fixed 32 px advance, only the local deformation varies.
+        let cells = |image: &RgbaImage| {
+            (0..3)
+                .map(|i| {
+                    image::imageops::crop_imm(image, config.x + 32 * i, config.y, 32, 40)
+                        .to_image()
+                        .into_raw()
+                })
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(cells(&original).len(), 1);
+        let varied = RenderConfig {
+            stroke_jitter: 5,
+            ..config.clone()
+        };
+        assert_eq!(cells(&renderer.render(&varied).unwrap()).len(), 3);
+    }
+
+    #[test]
+    fn configured_text_offset_moves_glyphs_inside_the_same_clip() {
+        let mut renderer = Renderer::default();
+        let mut config = sample();
+        config.text = "星".into();
+        let base = renderer.render(&config).unwrap();
+        config.offset_x = 17;
+        config.offset_y = 11;
+        let moved = renderer.render(&config).unwrap();
+        assert_ne!(base, moved);
+        for (x, y, pixel) in moved.enumerate_pixels() {
+            if *pixel != Rgba([255; 4]) {
+                assert!((config.x..config.x + config.rect_width).contains(&x));
+                assert!((config.y..config.y + config.rect_height).contains(&y));
+            }
+        }
+        config.offset_x = -17;
+        config.offset_y = -11;
+        assert_ne!(base, renderer.render(&config).unwrap());
+        config.text = "\n星".into();
+        config.rect_height = 38;
+        config.offset_x = 0;
+        config.offset_y = -45;
+        let second_line = renderer.render(&config).unwrap();
+        assert!(second_line.pixels().any(|p| *p != Rgba([255; 4])));
     }
 }

@@ -6,9 +6,9 @@ use xingjian::{assets, mcp, rendering};
 
 #[derive(Parser)]
 #[command(
-    name = "xingjian",
+    name = "qianbi",
     version,
-    about = "星笺 · 本地手写图片生成器",
+    about = "千笔 · 本地手写图片生成器 · 一字千面，笔笔不同。",
     after_help = "不带参数启动桌面编辑器。所有字体和图片处理均在本地完成。"
 )]
 struct Cli {
@@ -48,8 +48,12 @@ struct RenderArgs {
     save_preset: Option<PathBuf>,
     #[arg(long)]
     font: Option<String>,
+    /// 背景图片或 PDF 路径
     #[arg(long)]
     background: Option<String>,
+    /// PDF 背景页码，从 1 开始
+    #[arg(long)]
+    pdf_page: Option<u32>,
     #[arg(long)]
     font_size: Option<u32>,
     #[arg(long)]
@@ -68,6 +72,27 @@ struct RenderArgs {
     letter_spacing: Option<f64>,
     #[arg(long)]
     line_spacing: Option<f64>,
+    /// 框内水平偏移（像素，正值向右）
+    #[arg(long, allow_negative_numbers = true)]
+    offset_x: Option<i32>,
+    /// 框内垂直偏移（像素，正值向下）
+    #[arg(long, allow_negative_numbers = true)]
+    offset_y: Option<i32>,
+    /// 逐字字号浮动（0–30%）
+    #[arg(long)]
+    size_jitter: Option<u32>,
+    /// 逐字水平浮动（0–50 像素）
+    #[arg(long)]
+    jitter_x: Option<u32>,
+    /// 逐字垂直浮动（0–50 像素）
+    #[arg(long)]
+    jitter_y: Option<u32>,
+    /// 笔画局部偏移（字号的 0–10%）
+    #[arg(long)]
+    stroke_jitter: Option<u32>,
+    /// 复现随机笔迹的种子（0–2147483647）
+    #[arg(long)]
+    seed: Option<u32>,
 }
 
 fn read_text(path: &std::path::Path) -> Result<String> {
@@ -107,7 +132,11 @@ fn render(args: RenderArgs) -> Result<()> {
         fields.insert("text".to_owned(), Value::String(read_text(path)?));
     }
     replace!("font_path", args.font);
+    if args.background.is_some() {
+        fields.insert("pdf_page".into(), json!(1));
+    }
     replace!("bg_path", args.background);
+    replace!("pdf_page", args.pdf_page);
     replace!("font_size", args.font_size);
     replace!("font_color", args.color);
     replace!("font_weight", args.font_weight);
@@ -117,6 +146,13 @@ fn render(args: RenderArgs) -> Result<()> {
     replace!("rect_height", args.height);
     replace!("font_spacing", args.letter_spacing);
     replace!("line_spacing", args.line_spacing);
+    replace!("offset_x", args.offset_x);
+    replace!("offset_y", args.offset_y);
+    replace!("size_jitter", args.size_jitter);
+    replace!("jitter_x", args.jitter_x);
+    replace!("jitter_y", args.jitter_y);
+    replace!("stroke_jitter", args.stroke_jitter);
+    replace!("seed", args.seed);
     let config: rendering::RenderConfig = serde_json::from_value(config)?;
     if let Some(path) = &args.save_preset {
         if !path

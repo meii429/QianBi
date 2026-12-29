@@ -1,7 +1,7 @@
 [project]
 name = "handwriting-generator"
 version = "0.2.0"
-description = "星笺 · 让文字，带一点星光。本地手写图片生成器，提供桌面、CLI 和可选 MCP。"
+description = "千笔 · 一字千面，笔笔不同。本地手写图片生成器，提供桌面、CLI 和可选 MCP。"
 requires-python = ">=3.10"
 dependencies = ["PyQt6>=6.7,<7"]
 

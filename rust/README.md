@@ -1,8 +1,8 @@
-# 星笺 · Rust 原生版
+# 千笔 · QianBi · Rust 原生版
 
 纯 Rust 桌面编辑器与图片渲染核心。界面使用 egui/eframe + OpenGL，字体排版使用 rustybuzz/fontdue；不需要 Python、Qt、Node、浏览器或 WebView2。完整 9 款字体和全部内置纸张随可执行文件携带，离线使用。
 
-新项目 [星笺 Starclip](https://github.com/cpython666/starclip#星绘坊) 已在「星绘坊 → 月光笺」中通过本地 CLI 接入本渲染器，可从文字或剪贴记录生成手写纸笺。Starclip 目前需要单独安装或构建本项目的 Rust 版，再在月光笺中点击「选择星笺应用」；集成范围及版本说明见[仓库首页](../README.md#新项目星笺-starclip)。
+[下载 Windows x64 免安装版](https://github.com/meii429/QianBi/releases/latest/download/QianBi-Windows-x64.zip) · [项目来源与许可](../README.md#项目来源与许可)
 
 ## 运行和构建
 
@@ -17,15 +17,19 @@ cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnin
 cargo fmt --manifest-path rust/Cargo.toml --check
 ```
 
-macOS 打包：`sh rust/package-macos.sh`，结果在 `outputs/rust-build/星笺.app` 和同目录 ZIP。本地构建使用 ad-hoc 签名，公开分发时仍需开发者签名和公证。
+macOS 打包：`sh rust/package-macos.sh`，结果在 `outputs/rust-build/千笔.app` 和同目录 ZIP。本地构建使用 ad-hoc 签名，公开分发时仍需开发者签名和公证。
 
-Windows 构建：`cargo build --manifest-path rust/Cargo.toml --release --locked`，运行 `rust/target/release/xingjian.exe`。这个 EXE 已包含字体和纸张；无参数打开桌面，有子命令时作为 CLI/MCP 使用。GitHub Actions 的 `Rust desktop` 工作流在 macOS、Windows 分别检查和构建。界面需要正常的系统 OpenGL 驱动。
+Windows 构建：`cargo build --manifest-path rust/Cargo.toml --release --locked`，运行 `rust/target/release/xingjian.exe`。Windows 发行包将它命名为 `千笔.exe`。这个 EXE 已包含字体和纸张；无参数打开桌面，有子命令时作为 CLI/MCP 使用。GitHub Actions 的 `Rust desktop` 工作流在 macOS、Windows 分别检查和构建。界面需要正常的系统 OpenGL 驱动。
 
 `--no-default-features` 可以构建不带桌面的 CLI/MCP。通常只需分发默认构建的一个程序。
 
 ## 桌面
 
-左侧「内容 / 排版 / 纸张」，右侧纸张预览。支持输入和导入 UTF-8 文本、选择或导入字体、选择或导入纸张、创建纯色纸、字号/字重/墨色/字距/行距/边距/区域调整、画布缩放拖动、预设和 PNG/JPEG/WebP 导出。
+左侧「内容 / 排版 / 纸张 / 笔迹」，右侧纸张预览。支持输入和导入 UTF-8 文本、选择或导入字体、选择或导入纸张、创建纯色纸、字号/字重/墨色/字距/行距/边距/区域调整、画布缩放拖动、预设和 PNG/JPEG/WebP 导出。
+
+在「纸张 → 导入背景图片或 PDF…」中打开 PDF，使用翻页按钮或输入页码。导出时把当前页与文字合成图片，预设记录文件路径和页码。Windows 使用系统的 Windows.Data.Pdf，macOS 使用 Core Graphics，其他桌面系统需安装 Poppler 的 `pdfinfo` 和 `pdftoppm`。分辨率和参数见 [PDF 背景说明](../README.md#导入-pdf-背景)。
+
+顶栏「夜间模式」切换编辑器配色，纸张和墨色由文档决定。「排版」中的框内横移与纵移支持负值，可对齐纸张格线。「笔迹」中的「自然笔迹」一键应用随机字号、水平和垂直浮动、笔画局部偏移。「换一组」保留强度并更换种子。预设会记录种子，旧预设默认关闭随机效果。详见[笔迹参数表](../README.md#夜间模式和手写变化)。
 
 直接拖动预览中的文字区域即可定位，「左边距 / 上边距」会同步更新；单击数值可以输入精确位置，也会立即移动预览文字。空格＋拖动、中键拖动或拖动文字区域外的空白可移动纸张，右键拖动用于测量。
 
@@ -40,8 +44,10 @@ Windows 构建：`cargo build --manifest-path rust/Cargo.toml --release --locked
 ```sh
 rust/target/release/xingjian assets
 rust/target/release/xingjian render --text '你好，世界！' --output outputs/rust-hello.png
+rust/target/release/xingjian render --background paper.pdf --pdf-page 2 --text '春日随笔' --output outputs/page2.png
 rust/target/release/xingjian render --text-file letter.txt --font 'builtin:fonts/青叶手写体.ttf' --background 'builtin:bgs/letter.png' --font-size 24 --color '#24324a' --letter-spacing 0.1 --line-spacing 1.4 --output outputs/letter.png --save-preset outputs/letter.json
 rust/target/release/xingjian render --preset outputs/letter.json --text '新的一封信' --output outputs/next.webp
+rust/target/release/xingjian render --text '春春春春' --offset-x 3 --offset-y 4 --size-jitter 6 --jitter-x 1 --jitter-y 2 --stroke-jitter 3 --seed 42 --output outputs/spring.png
 rust/target/release/xingjian render --help
 rust/target/release/xingjian mcp --output-dir outputs
 ```
@@ -53,7 +59,7 @@ MCP 是本地 stdio 服务，提供 `list_assets` 和 `render_handwriting`，参
 ```json
 {
   "mcpServers": {
-    "xingjian-rust": {
+    "qianbi-rust": {
       "command": "/absolute/path/to/xingjian",
       "args": ["mcp", "--output-dir", "/absolute/path/to/outputs"]
     }
@@ -78,14 +84,15 @@ MCP 是本地 stdio 服务，提供 `list_assets` 和 `render_handwriting`，参
 - `src/gui.rs`：原生编辑器、异步预览和导出。
 - `src/clipboard.rs`：原尺寸图片复制与原生剪贴板验收。
 - `src/rendering.rs`：共享排版、裁切、图片编码、校验和预设。
+- `src/pdf.rs` 和 `src/pdf/` 负责 PDF 页数读取和单页渲染。
 - `src/assets.rs` / `build.rs`：完整字体压缩与嵌入。
-- `../icons/`：应用图标源文件与[生成记录](../icons/README.md)。GUI 显式设置运行图标，macOS 打包生成 ICNS，Windows 原生构建嵌入 ICO。
+- `../icons/`：应用图标源文件与[尺寸说明](../icons/README.md)。GUI 显式设置运行图标，macOS 打包生成 ICNS，Windows 原生构建嵌入 ICO。
 - `src/main.rs` / `src/mcp.rs`：CLI 和 MCP。
 - `tests/cli_mcp.rs`：真实子进程的命令行、协议和输出一致性测试。
 
 原生截图验收可使用 `XINGJIAN_SCREENSHOT=/absolute/path/ui.png`；程序等最新预览完成后截图退出。`XINGJIAN_WINDOW_SIZE=900x620` 可用于小窗口检查。截图文件只写到显式指定的位置。
 
-## 本次验收（2026-10-24）
+## 历史验收（2026-10-24）
 
 macOS arm64 应用实测约 28.44 MiB，ZIP 25.89 MiB，完整字体的嵌入数据约 22.49 MiB。此前 Qt 应用为 116.68 MiB、ZIP 54.03 MiB；应用体积减少约 75.6%。不同平台和编译器的结果会有差异。
 

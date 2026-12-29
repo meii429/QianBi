@@ -21,7 +21,7 @@ from rendering import (
 
 def create_server(output_dir):
     output_root = Path(output_dir).expanduser().resolve()
-    server = FastMCP("星笺", log_level="WARNING")
+    server = FastMCP("千笔", log_level="WARNING")
 
     @server.tool()
     async def list_assets() -> dict:
@@ -41,8 +41,12 @@ def create_server(output_dir):
         output_path is relative to that directory, or an absolute path inside it.
         options override a preset using RenderConfig fields: font_path, bg_path,
         font_size (pt), font_color, font_weight (100–900), x/y (pixels),
-        rect_width/rect_height (pixels), font_spacing (extra em), line_spacing
-        (line-height multiplier). Text beyond the rectangle is clipped.
+        rect_width/rect_height (pixels), pdf_page (1-based PDF background page),
+        font_spacing (extra em), line_spacing
+        (line-height multiplier), offset_x/offset_y (signed pixels within the
+        rectangle), size_jitter (0–30 percent), jitter_x/jitter_y (0–50 pixels),
+        stroke_jitter (0–10 percent of em) and seed (0–2147483647).
+        Jitter is per character. Text beyond the rectangle is clipped.
         Existing files are preserved unless overwrite is explicitly true.
         """
         path = Path(output_path).expanduser()
@@ -55,6 +59,8 @@ def create_server(output_dir):
         unknown = options.keys() - allowed
         if unknown:
             raise ValueError(f"未知排版参数：{', '.join(sorted(unknown))}")
+        if "bg_path" in options and "pdf_page" not in options:
+            options = {**options, "pdf_page": 1}
         config = replace(config, text=text, **options)
         # Qt stays on the server's main thread; no worker-thread GUI objects.
         ensure_application(headless=True)
@@ -66,7 +72,9 @@ def create_server(output_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="星笺 · 手写图片生成器的本地 stdio MCP 服务")
+    parser = argparse.ArgumentParser(
+        description="千笔 · 一字千面，笔笔不同。手写图片生成器的本地 stdio MCP 服务"
+    )
     parser.add_argument("--output-dir", default=ROOT / "outputs", help="允许写入图片的根目录")
     args = parser.parse_args()
     ensure_application(headless=True)

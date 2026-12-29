@@ -19,7 +19,7 @@ from rendering import (
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="星笺 · 手写图片生成器（无界面）", epilog="让文字，带一点星光。"
+        description="千笔 · 手写图片生成器（无界面）", epilog="一字千面，笔笔不同。"
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("assets", help="以 JSON 列出内置字体和背景")
@@ -32,7 +32,8 @@ def build_parser():
     render.add_argument("--force", action="store_true", help="允许覆盖已有图片")
     render.add_argument("--save-preset", help="将本次文字与排版保存为 JSON 预设")
     render.add_argument("--font", dest="font_path", help="TTF/OTF 字体路径")
-    render.add_argument("--background", dest="bg_path", help="背景图片路径")
+    render.add_argument("--background", dest="bg_path", help="背景图片或 PDF 路径")
+    render.add_argument("--pdf-page", type=int, help="PDF 背景页码，从 1 开始")
     render.add_argument("--font-size", type=int, help="字号（pt）")
     render.add_argument("--color", dest="font_color", help="颜色名称或 #RRGGBB")
     render.add_argument("--font-weight", type=int, help="字体粗细（100–900）")
@@ -46,6 +47,13 @@ def build_parser():
         "--letter-spacing", dest="font_spacing", type=float, help="附加字间距（em）"
     )
     render.add_argument("--line-spacing", type=float, help="行高倍数")
+    render.add_argument("--offset-x", type=int, help="框内水平偏移（像素，正值向右）")
+    render.add_argument("--offset-y", type=int, help="框内垂直偏移（像素，正值向下）")
+    render.add_argument("--size-jitter", type=int, help="逐字字号浮动（0–30%%）")
+    render.add_argument("--jitter-x", type=int, help="逐字水平浮动（0–50 像素）")
+    render.add_argument("--jitter-y", type=int, help="逐字垂直浮动（0–50 像素）")
+    render.add_argument("--stroke-jitter", type=int, help="笔画局部偏移（字号的 0–10%%）")
+    render.add_argument("--seed", type=int, help="复现随机笔迹的种子（0–2147483647）")
     return parser
 
 
@@ -64,6 +72,8 @@ def main(argv=None):
             for name in RenderConfig.__dataclass_fields__
             if hasattr(args, name) and getattr(args, name) is not None
         }
+        if args.bg_path is not None:
+            changes.setdefault("pdf_page", 1)
         if args.text_file is not None:
             changes["text"] = (
                 sys.stdin.read()

@@ -38,7 +38,7 @@ fn cli_rejects_non_json_preset_before_writing_image() {
         &[
             "render",
             "--text",
-            "星笺",
+            "千笔",
             "--output",
             "new.PNG",
             "--save-preset",
@@ -87,7 +87,7 @@ fn cli_embedded_assets_presets_formats_and_overwrite() {
             "--letter-spacing",
             "-0.05",
         ],
-        Some("\u{feff}星笺 <>&\n  你好，世界。".as_bytes()),
+        Some("\u{feff}千笔 <>&\n  你好，世界。".as_bytes()),
     );
     assert_success(&output);
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -97,7 +97,7 @@ fn cli_embedded_assets_presets_formats_and_overwrite() {
     );
     let preset: Value =
         serde_json::from_slice(&fs::read(directory.path().join("style.json")).unwrap()).unwrap();
-    assert_eq!(preset["text"], "星笺 <>&\n  你好，世界。");
+    assert_eq!(preset["text"], "千笔 <>&\n  你好，世界。");
     let original = fs::read(directory.path().join("letter.png")).unwrap();
     let output = cli(
         directory.path(),
@@ -188,8 +188,10 @@ fn mcp_stdio_render_parity_errors_and_confinement() {
     )
     .unwrap();
 
-    let options =
-        json!({"bg_path":"solid:#ffffff:320:240","x":10,"y":10,"rect_width":300,"rect_height":220});
+    let options = json!({
+        "bg_path":"solid:#ffffff:320:240","x":10,"y":10,"rect_width":300,"rect_height":220,
+        "offset_x":-3,"offset_y":2,"size_jitter":6,"jitter_x":1,"jitter_y":2,"stroke_jitter":3,"seed":42
+    });
     let messages = vec![
         request(0, "tools/list", json!({})),
         initialize(),
@@ -204,7 +206,7 @@ fn mcp_stdio_render_parity_errors_and_confinement() {
             4,
             "tools/call",
             json!({"name":"render_handwriting","arguments":{
-                "text":"星笺 <>&\n  原样保留", "output_path":"letter.png", "options":options
+                "text":"千笔 <>&\n  原样保留", "output_path":"letter.png", "options":options
             }}),
         ),
         request(
@@ -290,7 +292,7 @@ fn mcp_stdio_render_parity_errors_and_confinement() {
         &[
             "render",
             "--text",
-            "星笺 <>&\n  原样保留",
+            "千笔 <>&\n  原样保留",
             "--output",
             "cli.png",
             "--background",
@@ -303,6 +305,20 @@ fn mcp_stdio_render_parity_errors_and_confinement() {
             "300",
             "--height",
             "220",
+            "--offset-x",
+            "-3",
+            "--offset-y",
+            "2",
+            "--size-jitter",
+            "6",
+            "--jitter-x",
+            "1",
+            "--jitter-y",
+            "2",
+            "--stroke-jitter",
+            "3",
+            "--seed",
+            "42",
         ],
         None,
     );

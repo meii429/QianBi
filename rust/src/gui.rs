@@ -14,6 +14,9 @@ use std::{
 
 const INK: Color32 = Color32::from_rgb(43, 79, 68);
 const MUTED: Color32 = Color32::from_rgb(113, 120, 112);
+const DARK_INK: Color32 = Color32::from_rgb(177, 215, 192);
+const DARK_MUTED: Color32 = Color32::from_rgb(163, 175, 167);
+const TAGLINE: &str = "一字千面，笔笔不同。";
 const SAMPLE: &str =
     "把一颗星，藏进字里行间。\n\n愿每一句未曾说出口的话，\n都能在纸上，找到温柔的回响。";
 
@@ -115,10 +118,18 @@ fn update_texture(
 fn same_layout(a: &RenderConfig, b: &RenderConfig) -> bool {
     a.text == b.text
         && a.bg_path == b.bg_path
+        && a.pdf_page == b.pdf_page
         && a.font_path == b.font_path
         && a.font_size == b.font_size
         && a.font_color == b.font_color
         && a.font_weight == b.font_weight
+        && a.offset_x == b.offset_x
+        && a.offset_y == b.offset_y
+        && a.size_jitter == b.size_jitter
+        && a.jitter_x == b.jitter_x
+        && a.jitter_y == b.jitter_y
+        && a.stroke_jitter == b.stroke_jitter
+        && a.seed == b.seed
         && a.font_spacing == b.font_spacing
         && a.line_spacing == b.line_spacing
         && a.rect_width == b.rect_width
@@ -134,10 +145,12 @@ enum Action {
 
 pub fn run() -> anyhow::Result<()> {
     // eframe also applies this to the macOS Dock, overriding the bundle icon.
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icons/app-icon-256.png"))?;
+    let icon = Arc::new(eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../icons/app-icon-256.png"
+    ))?);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("星笺 · 手写图片生成器")
-        .with_icon(icon)
+        .with_title("千笔 · 手写图片生成器")
+        .with_icon(Arc::clone(&icon))
         .with_inner_size([1200.0, 800.0])
         .with_min_inner_size([840.0, 560.0]);
     if let Ok(size) = std::env::var("XINGJIAN_WINDOW_SIZE") {
@@ -153,9 +166,9 @@ pub fn run() -> anyhow::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "星笺",
+        "千笔",
         options,
-        Box::new(|cc| Ok(Box::new(Editor::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(Editor::new(cc, &icon)))),
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
@@ -165,6 +178,7 @@ struct Editor {
     observed_config: RenderConfig,
     fonts: Vec<String>,
     backgrounds: Vec<String>,
+    pdf_page_count: Option<u32>,
     tab: usize,
     revision: u64,
     submitted: u64,
@@ -173,6 +187,7 @@ struct Editor {
     requests: Sender<(u64, RenderConfig)>,
     results: Receiver<WorkerResult>,
     result_sender: Sender<WorkerResult>,
+    logo: egui::TextureHandle,
     background_texture: Option<LayerTexture>,
     text_texture: Option<LayerTexture>,
     text_drag: Option<TextDrag>,
@@ -182,6 +197,7 @@ struct Editor {
     zoom: f32,
     pan: Vec2,
     show_boundary: bool,
+    dark_mode: bool,
     measurement_start: Option<egui::Pos2>,
     measurement: Option<egui::Rect>,
     status: String,
@@ -200,7 +216,7 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> Self {
         configure_style(&cc.egui_ctx);
         configure_fonts(&cc.egui_ctx);
         let (request_tx, request_rx) = mpsc::channel::<(u64, RenderConfig)>();
@@ -254,11 +270,12 @@ impl Editor {
             config,
             fonts: items("fonts"),
             backgrounds: items("backgrounds"),
+            pdf_page_count: None,
             tab: std::env::var("XINGJIAN_TAB")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0)
-                .min(2),
+                .min(3),
             revision: 1,
             submitted: 0,
             rendered: 0,
@@ -266,6 +283,14 @@ impl Editor {
             requests: request_tx,
             results: result_rx,
             result_sender: result_tx,
+            logo: cc.egui_ctx.load_texture(
+                "qianbi",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
             background_texture: None,
             text_texture: None,
             text_drag: None,
@@ -275,6 +300,7 @@ impl Editor {
             zoom: 1.0,
             pan: Vec2::ZERO,
             show_boundary: false,
+            dark_mode: false,
             measurement_start: None,
             measurement: None,
             status: "正在准备纸张与笔迹…".into(),
@@ -403,7 +429,17 @@ impl Editor {
             .pick_file()
         {
             match rendering::load_preset(&path) {
-                Ok(config) => {
+                Ok(mut config) => {
+                    let page_count = match checked_pdf_page_count(&config) {
+                        Ok(page_count) => page_count,
+                        Err(error) => {
+                            self.report(Err(error));
+                            return;
+                        }
+                    };
+                    if page_count.is_none() {
+                        config.pdf_page = 1;
+                    }
                     if let Ok(Some((rgba, width, height))) =
                         rendering::parse_solid_paper(&config.bg_path)
                     {
@@ -413,10 +449,7 @@ impl Editor {
                         self.paper_height = height;
                     }
                     self.config = config;
-                    self.text_drag = None;
-                    self.pan_drag = false;
-                    self.fit = true;
-                    self.pan = Vec2::ZERO;
+                    self.reset_paper_view(page_count);
                     self.report(Ok(format!("已打开：{}", path.display())));
                 }
                 Err(error) => self.report(Err(error.to_string())),
@@ -427,7 +460,7 @@ impl Editor {
     fn save_preset(&mut self) {
         let selected = rfd::FileDialog::new()
             .set_title("保存排版预设")
-            .set_file_name("星笺预设.json")
+            .set_file_name("千笔预设.json")
             .add_filter("排版预设", &["json"])
             .save_file();
         if let Some(path) = confirmed_path(selected, "json") {
@@ -439,13 +472,32 @@ impl Editor {
         }
     }
 
+    fn set_background(&mut self, path: String) -> Result<(), String> {
+        let page_count = pdf_page_count_for(&path)?;
+        self.config.bg_path = path;
+        self.config.pdf_page = 1;
+        self.reset_paper_view(page_count);
+        Ok(())
+    }
+
+    fn reset_paper_view(&mut self, page_count: Option<u32>) {
+        self.pdf_page_count = page_count;
+        self.text_drag = None;
+        self.pan_drag = false;
+        self.fit = true;
+        self.pan = Vec2::ZERO;
+        // Reopening the same file must recheck its modification time and size.
+        self.revision += 1;
+        self.observed_config.clone_from(&self.config);
+    }
+
     fn export(&mut self, ctx: &egui::Context) {
         if self.export_busy {
             return;
         }
         let selected = rfd::FileDialog::new()
             .set_title("导出手写图片")
-            .set_file_name("星笺.png")
+            .set_file_name("千笔.png")
             .add_filter("图片（PNG / JPEG / WebP）", &["png", "jpg", "jpeg", "webp"])
             .save_file();
         let Some(path) = confirmed_path(selected, "png") else {
@@ -510,17 +562,23 @@ impl Editor {
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(251, 250, 246))
+                    .fill(surface_color(self.dark_mode))
                     .inner_margin(18.0),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.image((self.logo.id(), Vec2::splat(46.0)));
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("星笺").size(28.0).strong().color(INK));
                         ui.label(
-                            RichText::new("让文字，带一点星光。")
+                            RichText::new("千笔")
+                                .size(28.0)
+                                .strong()
+                                .color(ink_color(self.dark_mode)),
+                        );
+                        ui.label(
+                            RichText::new(TAGLINE)
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(muted_color(self.dark_mode)),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -535,7 +593,11 @@ impl Editor {
                                     })
                                     .color(Color32::WHITE),
                                 )
-                                .fill(INK)
+                                .fill(if self.dark_mode {
+                                    Color32::from_rgb(54, 106, 85)
+                                } else {
+                                    INK
+                                })
                                 .min_size(Vec2::new(104.0, 36.0)),
                             )
                             .on_hover_text("Ctrl / ⌘ + S · PNG / JPEG / WebP")
@@ -572,6 +634,13 @@ impl Editor {
                         {
                             self.action = Some(Action::OpenPreset);
                         }
+                        if ui.checkbox(&mut self.dark_mode, "夜间模式").changed() {
+                            ctx.set_theme(if self.dark_mode {
+                                egui::ThemePreference::Dark
+                            } else {
+                                egui::ThemePreference::Light
+                            });
+                        }
                     });
                 });
             });
@@ -584,29 +653,36 @@ impl Editor {
             .width_range(280.0..=440.0)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(251, 250, 246))
+                    .fill(surface_color(self.dark_mode))
                     .inner_margin(18.0),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (index, title) in ["内容", "排版", "纸张"].iter().enumerate() {
+                    for (index, title) in ["内容", "排版", "纸张", "笔迹"].iter().enumerate()
+                    {
                         ui.selectable_value(&mut self.tab, index, *title);
                     }
                 });
                 ui.add_space(14.0);
                 egui::ScrollArea::vertical()
+                    .id_salt(self.tab)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         0 => self.content_controls(ui),
                         1 => self.layout_controls(ui),
-                        _ => self.paper_controls(ui),
+                        2 => self.paper_controls(ui),
+                        _ => self.handwriting_controls(ui),
                     });
             });
     }
 
     fn content_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("写下此刻的心意").strong().color(INK));
+            ui.label(
+                RichText::new("写下此刻的心意")
+                    .strong()
+                    .color(ink_color(self.dark_mode)),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("导入文字").clicked() {
                     self.import_text();
@@ -629,10 +705,10 @@ impl Editor {
                 self.config.text.chars().count()
             ))
             .small()
-            .color(MUTED),
+            .color(muted_color(self.dark_mode)),
         );
         ui.add_space(16.0);
-        label(ui, "选择一种笔迹");
+        label(ui, "选择一种笔迹", self.dark_mode);
         egui::ComboBox::from_id_salt("font")
             .selected_text(asset_name(&self.config.font_path))
             .width(ui.available_width() - 8.0)
@@ -668,19 +744,19 @@ impl Editor {
         ui.label(
             RichText::new("完整字体随软件提供，离线也能落笔。")
                 .small()
-                .color(MUTED),
+                .color(muted_color(self.dark_mode)),
         );
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
-        label(ui, "字与字之间");
+        label(ui, "字与字之间", self.dark_mode);
         typography_controls(ui, &mut self.config);
         ui.add_space(20.0);
-        label(ui, "文字的位置与范围");
+        label(ui, "文字的位置与范围", self.dark_mode);
         ui.label(
-            RichText::new("可直接拖动画布中的文字；单击数值可输入。")
+            RichText::new("拖动文字可移动整个区域。横移、纵移可在框内微调文字。")
                 .small()
-                .color(MUTED),
+                .color(muted_color(self.dark_mode)),
         );
         egui::Grid::new("region")
             .num_columns(2)
@@ -697,6 +773,20 @@ impl Editor {
                 ui.add(
                     egui::DragValue::new(&mut self.config.y)
                         .range(0..=8192)
+                        .suffix(" px"),
+                );
+                ui.end_row();
+                ui.label("框内横移");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.offset_x)
+                        .range(-8192..=8192)
+                        .suffix(" px"),
+                );
+                ui.end_row();
+                ui.label("框内纵移");
+                ui.add(
+                    egui::DragValue::new(&mut self.config.offset_y)
+                        .range(-8192..=8192)
                         .suffix(" px"),
                 );
                 ui.end_row();
@@ -720,18 +810,134 @@ impl Editor {
         ui.label(
             RichText::new("边界线只在预览中显示。超出范围的文字会裁切，不会自动分页。")
                 .small()
-                .color(MUTED),
+                .color(muted_color(self.dark_mode)),
         );
         ui.add_space(12.0);
         ui.label(
             RichText::new("画布可拖动。Ctrl / ⌘ + 滚轮缩放，右键拖动测量，双击清除测量标记。")
                 .small()
-                .color(MUTED),
+                .color(muted_color(self.dark_mode)),
+        );
+    }
+
+    fn handwriting_controls(&mut self, ui: &mut egui::Ui) {
+        label(ui, "逐字变化", self.dark_mode);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("自然笔迹").clicked() {
+                self.config.size_jitter = 6;
+                self.config.jitter_x = 1;
+                self.config.jitter_y = 2;
+                self.config.stroke_jitter = 3;
+            }
+            let active = self.config.size_jitter
+                + self.config.jitter_x
+                + self.config.jitter_y
+                + self.config.stroke_jitter
+                > 0;
+            if ui
+                .add_enabled(active, egui::Button::new("换一组"))
+                .clicked()
+            {
+                self.config.seed = (self.config.seed + 1) % 2_147_483_648;
+            }
+            if ui.button("重置").clicked() {
+                self.config.size_jitter = 0;
+                self.config.jitter_x = 0;
+                self.config.jitter_y = 0;
+                self.config.stroke_jitter = 0;
+                self.config.seed = 0;
+            }
+        });
+        ui.add_space(10.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 148.0).clamp(78.0, 160.0);
+        ui.add(
+            egui::Slider::new(&mut self.config.size_jitter, 0..=30)
+                .suffix("%")
+                .text("随机字号"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.jitter_x, 0..=50)
+                .suffix(" px")
+                .text("横向随机"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.jitter_y, 0..=50)
+                .suffix(" px")
+                .text("纵向随机"),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.config.stroke_jitter, 0..=10)
+                .suffix("%")
+                .text("笔画偏移"),
+        );
+        ui.label(
+            RichText::new("笔画偏移会微调字形内部的线条，让重复的字各有差异。")
+                .small()
+                .color(muted_color(self.dark_mode)),
+        );
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label("随机种子");
+            ui.add(egui::DragValue::new(&mut self.config.seed).range(0..=2_147_483_647));
+        });
+        ui.label(
+            RichText::new("保存预设后，用相同的文字和设置即可复现这组笔迹。")
+                .small()
+                .color(muted_color(self.dark_mode)),
         );
     }
 
     fn paper_controls(&mut self, ui: &mut egui::Ui) {
-        label(ui, "为文字选一张纸");
+        label(ui, "为文字选一张纸", self.dark_mode);
+        if ui
+            .add_sized(
+                [ui.available_width(), 34.0],
+                egui::Button::new("导入背景图片或 PDF…"),
+            )
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("选择纸张背景或 PDF")
+                .add_filter("图片或 PDF", &["png", "jpg", "jpeg", "webp", "pdf"])
+                .pick_file()
+            {
+                let result = self.set_background(path.to_string_lossy().into_owned());
+                self.report(result.map(|()| "纸张已导入".into()));
+            }
+        }
+        if let Some(page_count) = self.pdf_page_count.filter(|&count| count > 1) {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let page = &mut self.config.pdf_page;
+                let previous = *page;
+                if ui
+                    .add_enabled(*page > 1, egui::Button::new("上一页"))
+                    .clicked()
+                {
+                    *page -= 1;
+                }
+                ui.add(egui::DragValue::new(&mut *page).range(1..=page_count));
+                ui.label(format!("/ {page_count} 页"));
+                if ui
+                    .add_enabled(*page < page_count, egui::Button::new("下一页"))
+                    .clicked()
+                {
+                    *page += 1;
+                }
+                if *page != previous {
+                    self.fit = true;
+                    self.pan = Vec2::ZERO;
+                }
+            });
+        }
+        ui.label(
+            RichText::new(format!("当前：{}", asset_name(&self.config.bg_path)))
+                .small()
+                .color(muted_color(self.dark_mode)),
+        );
+        ui.add_space(14.0);
+        label(ui, "内置纸张", self.dark_mode);
+        let mut selected_background = None;
         for path in &self.backgrounds {
             if ui
                 .add_sized(
@@ -740,30 +946,15 @@ impl Editor {
                 )
                 .clicked()
             {
-                self.config.bg_path = path.clone();
-                self.fit = true;
-                self.pan = Vec2::ZERO;
+                selected_background = Some(path.clone());
             }
         }
-        ui.add_space(8.0);
-        if ui.button("导入背景图片…").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("选择纸张背景")
-                .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
-                .pick_file()
-            {
-                self.config.bg_path = path.to_string_lossy().into_owned();
-                self.fit = true;
-                self.pan = Vec2::ZERO;
-            }
+        if let Some(path) = selected_background {
+            let result = self.set_background(path);
+            self.report(result.map(|()| "纸张已切换".into()));
         }
-        ui.label(
-            RichText::new(format!("当前：{}", asset_name(&self.config.bg_path)))
-                .small()
-                .color(MUTED),
-        );
         ui.add_space(22.0);
-        label(ui, "也可以从一张白纸开始");
+        label(ui, "也可以从一张白纸开始", self.dark_mode);
         ui.horizontal(|ui| {
             ui.label("纸色");
             ui.color_edit_button_srgb(&mut self.paper_color);
@@ -790,14 +981,18 @@ impl Editor {
                 self.paper_width,
                 self.paper_height,
             );
-            self.fit = true;
-            self.pan = Vec2::ZERO;
+            self.config.pdf_page = 1;
+            self.reset_paper_view(None);
         }
         ui.add_space(12.0);
         ui.label(
-            RichText::new("导出保留纸张原始像素尺寸。画布缩放不会改变图片清晰度。")
-                .small()
-                .color(MUTED),
+            RichText::new(if self.pdf_page_count.is_some() {
+                "PDF 按 144 DPI 载入，导出当前页。超大页面会等比缩小。"
+            } else {
+                "导出保留纸张原始像素尺寸。画布缩放不会改变图片清晰度。"
+            })
+            .small()
+            .color(muted_color(self.dark_mode)),
         );
     }
 
@@ -805,12 +1000,16 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(232, 235, 228))
+                    .fill(canvas_color(self.dark_mode))
                     .inner_margin(16.0),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("纸上预览").strong().color(INK));
+                    ui.label(
+                        RichText::new("纸上预览")
+                            .strong()
+                            .color(ink_color(self.dark_mode)),
+                    );
                     if self.submitted != self.rendered && !self.error {
                         ui.spinner();
                     }
@@ -838,7 +1037,7 @@ impl Editor {
                 ui.label(
                     RichText::new("拖动文字定位 · 空格＋拖动 / 中键移动纸张")
                         .small()
-                        .color(MUTED),
+                        .color(muted_color(self.dark_mode)),
                 );
                 ui.add_space(8.0);
                 let (canvas, response) = ui.allocate_exact_size(
@@ -983,7 +1182,7 @@ impl Editor {
                     painter.rect_stroke(
                         rect,
                         0.0,
-                        egui::Stroke::new(1.0, Color32::from_black_alpha(22)),
+                        egui::Stroke::new(1.0_f32, Color32::from_black_alpha(22)),
                         egui::StrokeKind::Inside,
                     );
                     if self.show_boundary || hovering_text || moving_text {
@@ -999,7 +1198,7 @@ impl Editor {
                         painter.with_clip_rect(rect.intersect(canvas)).rect_stroke(
                             region,
                             0.0,
-                            egui::Stroke::new(1.0, Color32::from_rgb(46, 128, 107)),
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(46, 128, 107)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -1012,7 +1211,7 @@ impl Editor {
                         overlay.rect_stroke(
                             bounds,
                             0.0,
-                            egui::Stroke::new(1.0, INK),
+                            egui::Stroke::new(1.0_f32, INK),
                             egui::StrokeKind::Inside,
                         );
                         let text = format!(
@@ -1038,7 +1237,7 @@ impl Editor {
                         egui::Align2::CENTER_CENTER,
                         "正在展开纸张…",
                         egui::FontId::proportional(16.0),
-                        MUTED,
+                        muted_color(self.dark_mode),
                     );
                 }
             });
@@ -1082,18 +1281,18 @@ impl eframe::App for Editor {
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(251, 250, 246))
+                    .fill(surface_color(self.dark_mode))
                     .inner_margin(10.0),
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&self.status).small().color(if self.error {
-                        Color32::from_rgb(167, 55, 45)
+                        ui.visuals().error_fg_color
                     } else {
-                        MUTED
+                        muted_color(self.dark_mode)
                     }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("关于星笺").clicked() {
+                        if ui.small_button("关于千笔").clicked() {
                             self.about = true;
                         }
                         if self.image_size.x > 0.0 {
@@ -1103,7 +1302,7 @@ impl eframe::App for Editor {
                                     self.image_size.x as u32, self.image_size.y as u32
                                 ))
                                 .small()
-                                .color(MUTED),
+                                .color(muted_color(self.dark_mode)),
                             );
                         }
                     });
@@ -1136,13 +1335,13 @@ impl eframe::App for Editor {
                 ctx.request_repaint_after(interval.saturating_sub(self.last_submitted.elapsed()));
             }
         }
-        egui::Window::new("关于星笺").open(&mut self.about).collapsible(false).resizable(false).default_width(340.0).show(ctx, |ui| {
-            ui.heading(RichText::new("星笺").color(INK));
-            ui.label("让文字，带一点星光。");
+        egui::Window::new("关于千笔").open(&mut self.about).collapsible(false).resizable(false).default_width(340.0).show(ctx, |ui| {
+            ui.heading(RichText::new("千笔").color(ink_color(self.dark_mode)));
+            ui.label(TAGLINE);
             ui.add_space(12.0);
             ui.label("把想说的话，写成一页有温度的纸笺。挑一种合心意的笔迹，慢慢调整字句之间的距离，收藏日常里微小而明亮的心事。");
             ui.add_space(10.0);
-            ui.label(RichText::new("文字和图片均在本机处理，可完全离线使用。").small().color(MUTED));
+            ui.label(RichText::new("文字和图片均在本机处理，可完全离线使用。").small().color(muted_color(self.dark_mode)));
         });
         self.screenshot(ctx);
     }
@@ -1150,31 +1349,70 @@ impl eframe::App for Editor {
 
 fn configure_style(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Light);
-    let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::light();
-    style.visuals.override_text_color = Some(Color32::from_rgb(49, 60, 52));
-    style.visuals.panel_fill = Color32::from_rgb(251, 250, 246);
-    style.visuals.window_fill = Color32::from_rgb(251, 250, 246);
-    style.visuals.extreme_bg_color = Color32::from_rgb(255, 254, 251);
-    style.visuals.selection.bg_fill = Color32::from_rgb(210, 227, 215);
-    style.visuals.selection.stroke = egui::Stroke::new(1.0, INK);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(242, 243, 236);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 243, 236);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(221, 231, 219);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(204, 221, 203);
-    style.spacing.item_spacing = egui::vec2(8.0, 9.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.slider_width = 160.0;
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    ctx.set_style_of(egui::Theme::Light, style);
+    let mut light = (*ctx.style()).clone();
+    light.visuals = egui::Visuals::light();
+    light.visuals.override_text_color = Some(Color32::from_rgb(49, 60, 52));
+    light.visuals.panel_fill = surface_color(false);
+    light.visuals.window_fill = surface_color(false);
+    light.visuals.extreme_bg_color = Color32::from_rgb(255, 254, 251);
+    light.visuals.selection.bg_fill = Color32::from_rgb(210, 227, 215);
+    light.visuals.selection.stroke = egui::Stroke::new(1.0_f32, INK);
+    light.visuals.widgets.inactive.bg_fill = Color32::from_rgb(242, 243, 236);
+    light.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(242, 243, 236);
+    light.visuals.widgets.hovered.bg_fill = Color32::from_rgb(221, 231, 219);
+    light.visuals.widgets.active.bg_fill = Color32::from_rgb(204, 221, 203);
+    let mut dark = (*ctx.style()).clone();
+    dark.visuals = egui::Visuals::dark();
+    dark.visuals.override_text_color = Some(Color32::from_rgb(230, 235, 230));
+    dark.visuals.panel_fill = surface_color(true);
+    dark.visuals.window_fill = surface_color(true);
+    dark.visuals.extreme_bg_color = Color32::from_rgb(25, 29, 28);
+    dark.visuals.selection.bg_fill = Color32::from_rgb(51, 77, 64);
+    dark.visuals.selection.stroke = egui::Stroke::new(1.0_f32, DARK_INK);
+    dark.visuals.widgets.inactive.bg_fill = Color32::from_rgb(54, 60, 57);
+    dark.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(54, 60, 57);
+    dark.visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 79, 70);
+    dark.visuals.widgets.active.bg_fill = Color32::from_rgb(74, 91, 79);
+    for style in [&mut light, &mut dark] {
+        style.spacing.item_spacing = egui::vec2(8.0, 9.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.slider_width = 160.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    }
+    ctx.set_style_of(egui::Theme::Light, light);
+    ctx.set_style_of(egui::Theme::Dark, dark);
+}
+
+fn surface_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(35, 40, 37)
+    } else {
+        Color32::from_rgb(251, 250, 246)
+    }
+}
+
+fn canvas_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(25, 29, 28)
+    } else {
+        Color32::from_rgb(232, 235, 228)
+    }
+}
+
+fn ink_color(dark: bool) -> Color32 {
+    if dark { DARK_INK } else { INK }
+}
+
+fn muted_color(dark: bool) -> Color32 {
+    if dark { DARK_MUTED } else { MUTED }
 }
 
 fn typography_controls(ui: &mut egui::Ui, config: &mut RenderConfig) {
@@ -1248,8 +1486,8 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).strong().color(INK));
+fn label(ui: &mut egui::Ui, text: &str, dark: bool) {
+    ui.label(RichText::new(text).strong().color(ink_color(dark)));
     ui.add_space(5.0);
 }
 
@@ -1319,6 +1557,30 @@ fn confirmed_path(selected: Option<PathBuf>, extension: &str) -> Option<PathBuf>
     Some(path)
 }
 
+fn pdf_page_count_for(path: &str) -> Result<Option<u32>, String> {
+    if !rendering::is_pdf(path) {
+        return Ok(None);
+    }
+    let page_count = rendering::pdf_page_count(path).map_err(|error| error.to_string())?;
+    if page_count == 0 {
+        return Err("PDF 不包含可显示的页面".into());
+    }
+    Ok(Some(page_count))
+}
+
+fn checked_pdf_page_count(config: &RenderConfig) -> Result<Option<u32>, String> {
+    let Some(page_count) = pdf_page_count_for(&config.bg_path)? else {
+        return Ok(None);
+    };
+    if !(1..=page_count).contains(&config.pdf_page) {
+        return Err(format!(
+            "预设页码 {} 超出 PDF 页数范围（1–{page_count}）",
+            config.pdf_page
+        ));
+    }
+    Ok(Some(page_count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1366,6 +1628,30 @@ mod tests {
         changed.x = 200;
         changed.y = 300;
         assert!(same_layout(&config, &changed));
+        changed.offset_x = 12;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.offset_y = -12;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.size_jitter = 6;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.jitter_x = 2;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.jitter_y = 2;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.stroke_jitter = 3;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.seed = 1;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
+        changed.pdf_page = 2;
+        assert!(!same_layout(&config, &changed));
+        changed = config.clone();
         changed.font_spacing = 0.5;
         assert!(!same_layout(&config, &changed));
     }

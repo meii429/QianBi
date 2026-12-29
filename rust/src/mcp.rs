@@ -59,6 +59,26 @@ fn confined_path(root: &Path, requested: &str) -> Result<PathBuf> {
 }
 
 fn tools() -> Value {
+    let options = json!({
+        "font_path": {"type": "string"}, "bg_path": {"type": "string", "description": "背景图片或 PDF 路径"},
+        "pdf_page": {"type": "integer", "minimum": 1, "description": "PDF 背景页码，从 1 开始"},
+        "font_color": {"type": "string"},
+        "font_size": {"type": "integer", "minimum": 1, "maximum": 200},
+        "font_weight": {"type": "integer", "minimum": 100, "maximum": 900},
+        "x": {"type": "integer", "minimum": 0, "maximum": 8192},
+        "y": {"type": "integer", "minimum": 0, "maximum": 8192},
+        "rect_width": {"type": "integer", "minimum": 1, "maximum": 8192},
+        "rect_height": {"type": "integer", "minimum": 1, "maximum": 8192},
+        "font_spacing": {"type": "number", "minimum": -1, "maximum": 2},
+        "line_spacing": {"type": "number", "minimum": 0.1, "maximum": 5},
+        "offset_x": {"type": "integer", "minimum": -8192, "maximum": 8192, "description": "框内水平偏移（px）"},
+        "offset_y": {"type": "integer", "minimum": -8192, "maximum": 8192, "description": "框内垂直偏移（px）"},
+        "size_jitter": {"type": "integer", "minimum": 0, "maximum": 30, "description": "逐字字号浮动百分比"},
+        "jitter_x": {"type": "integer", "minimum": 0, "maximum": 50, "description": "逐字水平浮动（px）"},
+        "jitter_y": {"type": "integer", "minimum": 0, "maximum": 50, "description": "逐字垂直浮动（px）"},
+        "stroke_jitter": {"type": "integer", "minimum": 0, "maximum": 10, "description": "笔画偏移占字号的百分比"},
+        "seed": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "复现随机笔迹的种子"}
+    });
     json!({"tools": [
         {
             "name": "list_assets",
@@ -78,18 +98,7 @@ fn tools() -> Value {
                     "overwrite": {"type": "boolean", "default": false},
                     "options": {
                         "type": ["object", "null"], "additionalProperties": false,
-                        "properties": {
-                            "font_path": {"type": "string"}, "bg_path": {"type": "string"},
-                            "font_color": {"type": "string"},
-                            "font_size": {"type": "integer", "minimum": 1, "maximum": 200},
-                            "font_weight": {"type": "integer", "minimum": 100, "maximum": 900},
-                            "x": {"type": "integer", "minimum": 0, "maximum": 8192},
-                            "y": {"type": "integer", "minimum": 0, "maximum": 8192},
-                            "rect_width": {"type": "integer", "minimum": 1, "maximum": 8192},
-                            "rect_height": {"type": "integer", "minimum": 1, "maximum": 8192},
-                            "font_spacing": {"type": "number", "minimum": -1, "maximum": 2},
-                            "line_spacing": {"type": "number", "minimum": 0.1, "maximum": 5}
-                        }
+                        "properties": options
                     }
                 }
             },
@@ -138,6 +147,9 @@ fn call_tool(call: ToolCall, root: &Path) -> Result<Value> {
             let fields = config.as_object_mut().context("无效配置")?;
             if let Some(options) = args.options {
                 ensure!(!options.contains_key("text"), "请通过 text 参数指定文字");
+                if options.contains_key("bg_path") {
+                    fields.insert("pdf_page".into(), json!(1));
+                }
                 fields.extend(options);
             }
             fields.insert("text".to_owned(), Value::String(args.text));
@@ -223,7 +235,7 @@ fn dispatch(message: Value, session: &mut Session, root: &Path) -> Option<Value>
             };
             session.initialized = true;
             json!({"protocolVersion": version, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "xingjian", "title": "星笺", "version": env!("CARGO_PKG_VERSION")}})
+                "serverInfo": {"name": "qianbi", "title": "千笔", "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         _ if !session.ready => {

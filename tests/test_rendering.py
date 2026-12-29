@@ -12,6 +12,7 @@ from PyQt6.QtGui import QColor, QImage
 from rendering import (
     RenderConfig,
     _document,
+    background_page,
     ensure_application,
     load_preset,
     render_image,
@@ -73,15 +74,104 @@ class RenderingTests(unittest.TestCase):
             render_image(replace(self.config, text="")).pixelColor(20, 20), QColor("white")
         )
 
+    def test_repeated_characters_vary_in_shape_and_reproduce_with_seed(self):
+        # With fixed 48 px advances, a change inside the individual ink bounds
+        # cannot be explained by translating the entire character.
+        config = replace(
+            self.config, text="春春春春", font_size=36, font_spacing=0, rect_height=100
+        )
+
+        def ink_shapes(image):
+            shapes = []
+            for left in range(config.x, config.x + 192, 48):
+                points = {
+                    (x, y)
+                    for y in range(config.y, config.y + 80)
+                    for x in range(left, left + 48)
+                    if image.pixelColor(x, y).red() < 160
+                }
+                self.assertTrue(points)
+                x0 = min(x for x, y in points)
+                y0 = min(y for x, y in points)
+                shapes.append(frozenset((x - x0, y - y0) for x, y in points))
+            return set(shapes)
+
+        original = render_image(config)
+        self.assertEqual(original, render_image(replace(config, seed=9)))
+        varied = replace(config, stroke_jitter=5, seed=9)
+        image = render_image(varied)
+        self.assertEqual(len(ink_shapes(image)), 4)
+        self.assertEqual(image, render_image(varied))
+        self.assertNotEqual(image, render_image(replace(varied, seed=10)))
+        for name in ("jitter_x", "jitter_y", "size_jitter"):
+            with self.subTest(name=name):
+                self.assertNotEqual(original, render_image(replace(config, **{name: 10})))
+
+    def test_signed_offset_and_variations_stay_inside_the_clip(self):
+        config = replace(self.config, text="\n春", rect_height=38)
+        empty = render_image(replace(config, text=""))
+        self.assertEqual(render_image(config), empty)
+        for strength in (0, 4):
+            shifted = replace(config, offset_y=-45, offset_x=14, stroke_jitter=strength)
+            image = render_image(shifted)
+            self.assertNotEqual(image, empty)
+            self.assertEqual(
+                image.copy(0, 0, 24, image.height()), empty.copy(0, 0, 24, image.height())
+            )
+        varied = replace(
+            config,
+            text="春春春春春春春\n秋秋秋秋秋秋",
+            offset_x=-12,
+            offset_y=-8,
+            jitter_x=12,
+            jitter_y=8,
+            stroke_jitter=6,
+            size_jitter=20,
+        )
+        image = render_image(varied)
+        self.assertNotEqual(image, empty)
+        for x, y, w, h in ((0, 0, 240, 10), (0, 48, 240, 132), (0, 0, 10, 180), (210, 0, 30, 180)):
+            self.assertEqual(image.copy(x, y, w, h), empty.copy(x, y, w, h))
+
     def test_preset_roundtrip_and_relative_resources(self):
         path = self.directory / "preset.json"
         save_preset(self.config, path)
         loaded = load_preset(path)
         self.assertEqual(loaded, self.config)
-        self.assertIn('"bg_path": "paper.png"', path.read_text())
+        self.assertIn('"bg_path": "paper.png"', path.read_text(encoding="utf-8"))
+        path.write_text('{"font_size": 28}')
+        self.assertEqual(load_preset(path), RenderConfig(font_size=28))
         path.write_text('{"font_size": "large"}')
         with self.assertRaises(ValueError):
             load_preset(path)
+
+    def test_pdf_background_pages_render_and_preserve_page_selection(self):
+        path = self.directory / "two-pages.pdf"
+        path.write_bytes((Path(__file__).parent / "fixtures/two-pages.pdf").read_bytes())
+
+        first = render_image(replace(self.config, bg_path=str(path)))
+        second_config = replace(self.config, bg_path=str(path), pdf_page=2)
+        self.assertEqual(background_page(second_config)[1], 2)
+        second = render_image(second_config)
+        self.assertEqual((first.width(), first.height()), (594, 840))
+        self.assertEqual(first.size(), second.size())
+        self.assertEqual(first.pixelColor(first.width() // 2, first.height() // 2), QColor("red"))
+        self.assertEqual(
+            second.pixelColor(second.width() // 2, second.height() // 2), QColor("blue")
+        )
+        self.assertEqual(second.pixelColor(0, 0), QColor("white"))
+
+        preset = self.directory / "pdf-page.json"
+        save_preset(second_config, preset)
+        self.assertEqual(load_preset(preset), second_config)
+        with self.assertRaisesRegex(ValueError, "PDF 页码超出范围"):
+            render_image(replace(second_config, pdf_page=3))
+
+    def test_invalid_pdf_reports_specific_error(self):
+        path = self.directory / "broken.pdf"
+        path.write_bytes(b"not a PDF document")
+        with self.assertRaisesRegex(ValueError, "损坏或不是有效的 PDF"):
+            render_image(replace(self.config, bg_path=str(path)))
 
     def test_invalid_inputs_fail_cleanly(self):
         for updates in (
@@ -91,6 +181,13 @@ class RenderingTests(unittest.TestCase):
             {"rect_height": -1},
             {"font_color": "invalid color"},
             {"line_spacing": float("nan")},
+            {"offset_x": -8193},
+            {"offset_y": 8193},
+            {"size_jitter": 31},
+            {"jitter_x": -1},
+            {"jitter_y": True},
+            {"stroke_jitter": 11},
+            {"seed": 2_147_483_648},
         ):
             with self.subTest(updates=updates), self.assertRaises(ValueError):
                 render_image(replace(self.config, **updates))

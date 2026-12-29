@@ -152,12 +152,114 @@ class GUITests(unittest.TestCase):
                     self.window.write_preset()
                 self.assertEqual(load_preset(destination), config)
 
+    def test_handwriting_variation_controls_and_presets(self):
+        config = replace(
+            self.config,
+            offset_x=-12,
+            offset_y=9,
+            size_jitter=8,
+            jitter_x=3,
+            jitter_y=4,
+            stroke_jitter=5,
+            seed=71234,
+        )
+        source = self.directory / "variation.json"
+        save_preset(config, source)
+        with patch("main.QFileDialog.getOpenFileName", return_value=(str(source), "JSON (*.json)")):
+            self.window.open_preset()
+        self.assertEqual(self.window.current_config(), config)
+        output = self.directory / "varied.png"
+        with patch("main.QFileDialog.getSaveFileName", return_value=(str(output), "PNG (*.png)")):
+            self.window.export_image()
+        self.assert_image_equal(self.window.image, QImage(str(output)))
+        self.assert_image_equal(self.window.image, render_image(config))
+        self.window.use_natural_variation()
+        natural = self.window.current_config()
+        self.assertEqual(
+            (natural.size_jitter, natural.jitter_x, natural.jitter_y, natural.stroke_jitter),
+            (6, 1, 2, 3),
+        )
+        first_seed = natural.seed
+        self.window.reroll_button.click()
+        self.assertNotEqual(self.window.current_config().seed, first_seed)
+        self.window.reset_variation()
+        self.assertFalse(self.window.reroll_button.isEnabled())
+        reset = self.window.current_config()
+        self.assertEqual(
+            (reset.size_jitter, reset.jitter_x, reset.jitter_y, reset.stroke_jitter, reset.seed),
+            (0, 0, 0, 0, 0),
+        )
+
+    def test_theme_toggle_preserves_exported_image_and_config(self):
+        original_config = self.window.current_config()
+        original_image = self.window.image.copy()
+        self.window.theme_button.setChecked(True)
+        self.app.processEvents()
+        self.assertTrue(self.window.night_mode)
+        self.assertEqual(self.window.theme_button.text(), "日间模式")
+        self.assertIn("#191821", self.app.styleSheet())
+        self.assertEqual(self.window.current_config(), original_config)
+        self.assert_image_equal(self.window.image, original_image)
+        self.window.theme_button.setChecked(False)
+        self.assertFalse(self.window.night_mode)
+        self.assertEqual(self.window.theme_button.text(), "夜间模式")
+        self.assertEqual(self.window.current_config(), original_config)
+
+    def test_pdf_background_navigation_preview_and_export(self):
+        path = self.directory / "paper.pdf"
+        path.write_bytes((Path(__file__).parent / "fixtures/two-pages.pdf").read_bytes())
+
+        with patch("main.QFileDialog.getOpenFileName", return_value=(str(path), "")) as choose:
+            self.window.choose_background()
+        self.assertIn("*.pdf", choose.call_args.args[-1])
+        self.assertIn("千笔", self.window.windowTitle())
+        self.assertFalse(self.window.pdf_navigation.isHidden())
+        self.assertEqual(self.window.pdf_page_count.text(), "/ 2 页")
+        first_page = self.window.image.copy()
+        self.window.pdf_next.click()
+        self.assertTrue(self.window.update_preview())
+        self.assertEqual(self.window.current_config().pdf_page, 2)
+        self.assertNotEqual(self.window.image, first_page)
+        thumb = self.window.paper_thumbnail.pixmap().toImage()
+        self.assertEqual(thumb.pixelColor(thumb.width() // 2, thumb.height() // 2), QColor("blue"))
+        self.assertFalse(self.window.pdf_next.isEnabled())
+        self.assertEqual(
+            self.window.image.pixelColor(
+                self.window.image.width() // 2, self.window.image.height() // 2
+            ),
+            QColor("blue"),
+        )
+        output = self.directory / "page-two.png"
+        with patch("main.QFileDialog.getSaveFileName", return_value=(str(output), "PNG (*.png)")):
+            self.window.export_image()
+        self.assert_image_equal(QImage(str(output)), self.window.image)
+
+        selected = self.window.current_config()
+        broken = self.directory / "broken.pdf"
+        broken.write_bytes(b"invalid document")
+        with patch("main.QMessageBox.warning") as warning:
+            self.window.use_config(replace(selected, bg_path=str(broken)))
+        warning.assert_called_once()
+        self.assertEqual(self.window.current_config(), selected)
+        image_config = replace(self.config, pdf_page=2)
+        self.window.use_config(image_config)
+        self.assertTrue(self.window.pdf_navigation.isHidden())
+        self.assertEqual(self.window.current_config().pdf_page, 1)
+        self.window.use_config(selected)
+        self.assertEqual(self.window.current_config(), selected)
+        self.assert_image_equal(self.window.image, QImage(str(output)))
+
     def test_tabs_keep_export_accessible_in_small_windows(self):
         self.window.show()
         for width, height in ((900, 620), (840, 560)):
             self.window.resize(width, height)
             for index, control in enumerate(
-                (self.window.text_edit, self.window.controls["rect_width"], self.window.paper_combo)
+                (
+                    self.window.text_edit,
+                    self.window.controls["rect_width"],
+                    self.window.paper_combo,
+                    self.window.controls["stroke_jitter"],
+                )
             ):
                 with self.subTest(size=(width, height), tab=index):
                     self.window.tabs.setCurrentIndex(index)
@@ -266,6 +368,8 @@ app = QApplication([])
 window = HandFontWindow()
 window.resize(900, 620)
 window.show()
+window.use_natural_variation()
+window.update_preview()
 visible = []
 for index in range(window.tabs.count()):
     window.tabs.setCurrentIndex(index)
@@ -297,7 +401,7 @@ window.close()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 data = json.loads(result.stdout)
                 self.assertEqual(data["window_size"], [900, 620])
-                self.assertEqual(data["export_visible"], [True, True, True])
+                self.assertEqual(data["export_visible"], [True, True, True, True])
                 self.assertAlmostEqual(data["device_pixel_ratio"], float(scale))
                 rendered = data["size"], data["sha256"]
                 if baseline is None:

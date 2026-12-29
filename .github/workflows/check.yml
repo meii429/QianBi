@@ -39,17 +39,17 @@ jobs:
         run: uv run --no-sync pyinstaller --noconfirm main.spec
       - name: Archive macOS app with executable permissions and symlinks
         if: runner.os == 'macOS'
-        run: tar -czf HandwritingGenerator-macOS-${{ runner.arch }}.tar.gz -C dist '星笺.app'
+        run: tar -czf QianBi-macOS-${{ runner.arch }}.tar.gz -C dist '千笔.app'
       - name: Archive Windows app
         if: runner.os == 'Windows'
-        run: Compress-Archive -Path 'dist/星笺' -DestinationPath HandwritingGenerator-Windows-${{ runner.arch }}.zip
+        run: Compress-Archive -Path 'dist/千笔' -DestinationPath QianBi-Windows-${{ runner.arch }}.zip
       - name: Upload desktop package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: HandwritingGenerator-${{ runner.os }}-${{ runner.arch }}
+          name: QianBi-${{ runner.os }}-${{ runner.arch }}
           path: |
-            HandwritingGenerator-*.tar.gz
-            HandwritingGenerator-*.zip
+            QianBi-*.tar.gz
+            QianBi-*.zip
           if-no-files-found: error
           retention-days: 14
           compression-level: 0

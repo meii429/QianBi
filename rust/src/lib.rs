@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod mcp;
+mod pdf;
 pub mod rendering;
 
 #[cfg(feature = "gui")]

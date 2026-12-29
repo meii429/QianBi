@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 root = Path(SPECPATH)
-app_name = "星笺"
+app_name = "千笔"
 icon_path = str(root / "logo.png")
 bundle_icon = str(root / "icons" / "app-icon.png")
 

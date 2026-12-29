@@ -3,7 +3,7 @@ name = "xingjian"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "星笺 · 离线手写图片生成器"
+description = "千笔 · 离线手写图片生成器"
 license = "MIT"
 
 [features]
@@ -35,6 +35,7 @@ brotli = "8"
 embed-resource = "=3.0.12"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Data_Pdf", "Storage_Streams", "UI", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [profile.release]

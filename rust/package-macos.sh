@@ -3,21 +3,21 @@ set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repository_dir=$(dirname "$project_dir")
 package_dir="$repository_dir/outputs/rust-build"
-app_dir="$package_dir/星笺.app"
+app_dir="$package_dir/千笔.app"
 
 cargo build --manifest-path "$project_dir/Cargo.toml" --release --locked
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
-cp "$project_dir/target/release/xingjian" "$app_dir/Contents/MacOS/xingjian.next"
-mv -f "$app_dir/Contents/MacOS/xingjian.next" "$app_dir/Contents/MacOS/xingjian"
+cp "$project_dir/target/release/xingjian" "$app_dir/Contents/MacOS/qianbi.next"
+mv -f "$app_dir/Contents/MacOS/qianbi.next" "$app_dir/Contents/MacOS/qianbi"
 cp "$repository_dir/LICENSE" "$app_dir/Contents/Resources/LICENSE"
 cat > "$app_dir/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>星笺</string>
-<key>CFBundleDisplayName</key><string>星笺</string>
+<key>CFBundleName</key><string>千笔</string>
+<key>CFBundleDisplayName</key><string>千笔</string>
 <key>CFBundleIdentifier</key><string>org.handwritinggenerator.xingjian.rust</string>
-<key>CFBundleExecutable</key><string>xingjian</string>
+<key>CFBundleExecutable</key><string>qianbi</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
@@ -37,5 +37,5 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icon_dir/AppIcon.iconset" -o "$app_dir/Contents/Resources/AppIcon.icns"
 codesign --force --deep --sign - "$app_dir"
-ditto -c -k --sequesterRsrc --keepParent "$app_dir" "$package_dir/星笺-macOS-$(uname -m).zip"
-du -sh "$app_dir" "$package_dir/星笺-macOS-$(uname -m).zip"
+ditto -c -k --sequesterRsrc --keepParent "$app_dir" "$package_dir/千笔-macOS-$(uname -m).zip"
+du -sh "$app_dir" "$package_dir/千笔-macOS-$(uname -m).zip"

@@ -4,7 +4,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -39,6 +39,7 @@ from rendering import (
     MAX_DIMENSION,
     MAX_PIXELS,
     RenderConfig,
+    background_page,
     list_assets,
     load_preset,
     render_image,
@@ -48,7 +49,7 @@ from rendering import (
 )
 from ui_style import apply_theme
 
-IMAGE_FILTER = "图片 (*.png *.jpg *.jpeg *.webp *.bmp)"
+IMAGE_FILTER = "背景图片或 PDF (*.png *.jpg *.jpeg *.webp *.bmp *.pdf)"
 SAVE_FILTER = "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)"
 SAMPLE_TEXT = "把一颗星，藏进字里行间。\n\n愿每一句未曾说出口的话，\n都能在纸上，找到温柔的回响。"
 
@@ -242,15 +243,18 @@ class DecimalSpinBox(QDoubleSpinBox):
 
 
 class HandFontWindow(QMainWindow):
+    VARIATION = {"size_jitter": 6, "jitter_x": 1, "jitter_y": 2, "stroke_jitter": 3}
+
     def __init__(self):
         super().__init__()
         apply_theme(QApplication.instance())
-        self.setWindowTitle("星笺 · 手写图片生成器")
+        self.setWindowTitle("千笔 · 手写图片生成器")
         self.setWindowIcon(QIcon(str(resource_path("logo.png"))))
         self.setMinimumSize(840, 560)
         screen = self.screen().availableGeometry()
         self.resize(min(1280, screen.width() - 48), min(880, screen.height() - 80))
         self.config = RenderConfig(text=SAMPLE_TEXT)
+        self.night_mode = False
         self._loading = True
         self.image = None
         self.render_timer = QTimer(self)
@@ -271,20 +275,21 @@ class HandFontWindow(QMainWindow):
         header.setObjectName("header")
         bar = QHBoxLayout(header)
         bar.setContentsMargins(24, 16, 24, 16)
-        mark = QLabel("星")
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setFixedSize(42, 42)
-        mark.setStyleSheet(
-            "background: #6550bd; color: white; border-radius: 12px; font-size: 22px;"
-        )
+        mark = QLabel()
+        mark.setPixmap(self.windowIcon().pixmap(QSize(44, 44), self.devicePixelRatioF()))
         bar.addWidget(mark)
         brand = QVBoxLayout()
         brand.setSpacing(0)
-        brand.addWidget(self.label("星笺", "brand"))
-        brand.addWidget(self.label("让文字，带一点星光。", "eyebrow"))
+        brand.addWidget(self.label("千笔", "brand"))
+        brand.addWidget(self.label("一字千面，笔笔不同。", "eyebrow"))
         bar.addLayout(brand)
         bar.addStretch()
-        bar.addWidget(self.button("关于星笺", self.show_about))
+        self.theme_button = self.button("夜间模式", None)
+        self.theme_button.setCheckable(True)
+        self.theme_button.setAccessibleName("切换夜间模式")
+        self.theme_button.toggled.connect(self.set_night_mode)
+        bar.addWidget(self.theme_button)
+        bar.addWidget(self.button("关于千笔", self.show_about))
         self.open_button = self.button("打开预设", self.open_preset)
         self.save_button = self.button("保存预设", self.write_preset)
         self.export_button = self.button("导出图片", self.export_image)
@@ -378,6 +383,29 @@ class HandFontWindow(QMainWindow):
         self.add_control(spacing_form, "font_spacing", "附加字距 · em", -1.0, 2.0, 0.05)
         self.add_control(spacing_form, "line_spacing", "行距 · 倍数", 0.1, 5.0, 0.05)
         layout_page.addLayout(spacing_form)
+        layout_page.addSpacing(18)
+        layout_page.addWidget(self.label("框内文字偏移", "sectionTitle"))
+        offset_form = QFormLayout()
+        offset_form.setSpacing(10)
+        self.add_control(
+            offset_form,
+            "offset_x",
+            "水平 · px",
+            -MAX_DIMENSION,
+            MAX_DIMENSION,
+            1,
+            with_slider=False,
+        )
+        self.add_control(
+            offset_form,
+            "offset_y",
+            "垂直 · px",
+            -MAX_DIMENSION,
+            MAX_DIMENSION,
+            1,
+            with_slider=False,
+        )
+        layout_page.addLayout(offset_form)
         layout_page.addSpacing(12)
         note = self.label(
             "打开画布上的「文字边界」，可查看排版范围。超出区域的文字会裁切。", "hint"
@@ -388,7 +416,6 @@ class HandFontWindow(QMainWindow):
 
         paper_page = self.tab_page("纸张")
         paper_page.addWidget(self.label("为文字选一张纸", "sectionTitle"))
-        paper_page.addWidget(self.label("内置信纸，也可以使用自己的图片", "hint"))
         self.paper_combo = QComboBox()
         self.paper_combo.setAccessibleName("背景纸张")
         self.paper_combo.setSizeAdjustPolicy(
@@ -399,6 +426,25 @@ class HandFontWindow(QMainWindow):
             self.paper_combo.addItem(Path(path).stem, path)
         self.paper_combo.currentIndexChanged.connect(self.choose_builtin_background)
         paper_page.addWidget(self.paper_combo)
+        paper_page.addWidget(self.button("导入背景图片或 PDF…", self.choose_background))
+        self.pdf_navigation = QWidget()
+        pdf_controls = QHBoxLayout(self.pdf_navigation)
+        pdf_controls.setContentsMargins(0, 0, 0, 0)
+        self.pdf_previous = self.button("上一页", self.previous_pdf_page)
+        self.pdf_page_spin = QSpinBox()
+        self.pdf_page_spin.setRange(1, 1)
+        self.pdf_page_spin.setKeyboardTracking(False)
+        self.pdf_page_spin.setAccessibleName("PDF 背景页码")
+        self.pdf_page_spin.valueChanged.connect(self.schedule_preview)
+        self.pdf_page_count = self.label("/ 1 页", "hint")
+        self.pdf_next = self.button("下一页", self.next_pdf_page)
+        pdf_controls.addWidget(self.pdf_previous)
+        pdf_controls.addWidget(self.pdf_page_spin)
+        pdf_controls.addWidget(self.pdf_page_count)
+        pdf_controls.addWidget(self.pdf_next)
+        paper_page.addWidget(self.pdf_navigation)
+        self.pdf_navigation.hide()
+        self.controls["pdf_page"] = self.pdf_page_spin
         self.paper_thumbnail = self.label("", "paperThumbnail")
         self.paper_thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.paper_thumbnail.setMinimumHeight(200)
@@ -406,10 +452,41 @@ class HandFontWindow(QMainWindow):
         self.background_label = self.label("", "paperName")
         self.background_label.setWordWrap(True)
         paper_page.addWidget(self.background_label)
-        paper_page.addWidget(self.button("从文件选择背景…", self.choose_background))
         paper_page.addWidget(self.button("创建纯色纸张", self.create_background))
         paper_page.addStretch()
-        paper_page.addWidget(self.label("导出尺寸与背景原图保持一致。", "hint"))
+        self.paper_note = self.label("导出尺寸与背景原图保持一致。", "hint")
+        self.paper_note.setWordWrap(True)
+        paper_page.addWidget(self.paper_note)
+        self.paper_cache_key = None
+
+        handwriting = self.tab_page("笔迹")
+        handwriting.addWidget(self.label("逐字变化", "sectionTitle"))
+        variation_actions = QHBoxLayout()
+        variation_actions.addWidget(self.button("自然笔迹", self.use_natural_variation))
+        self.reroll_button = self.button("换一组", self.change_variation_seed)
+        variation_actions.addWidget(self.reroll_button)
+        variation_actions.addWidget(self.button("重置", self.reset_variation))
+        handwriting.addLayout(variation_actions)
+        variation_form = QFormLayout()
+        variation_form.setSpacing(10)
+        self.add_control(variation_form, "size_jitter", "随机字号 · %", 0, 30, 1)
+        self.add_control(variation_form, "jitter_x", "横向随机 · px", 0, 50, 1)
+        self.add_control(variation_form, "jitter_y", "纵向随机 · px", 0, 50, 1)
+        self.add_control(variation_form, "stroke_jitter", "笔画偏移 · %", 0, 10, 1)
+        handwriting.addLayout(variation_form)
+        stroke_note = self.label("笔画偏移能让同一个字的写法略有不同。", "hint")
+        stroke_note.setWordWrap(True)
+        handwriting.addWidget(stroke_note)
+        seed_form = QFormLayout()
+        self.add_control(seed_form, "seed", "随机种子", 0, 2_147_483_647, 1, with_slider=False)
+        handwriting.addLayout(seed_form)
+        seed_note = self.label("保存预设可保留这组笔迹。", "hint")
+        seed_note.setWordWrap(True)
+        handwriting.addWidget(seed_note)
+        handwriting.addStretch()
+        for key in self.VARIATION:
+            self.controls[key].valueChanged.connect(self.update_reroll_button)
+        self.update_reroll_button()
 
         preview = QFrame()
         preview.setObjectName("preview")
@@ -482,11 +559,11 @@ class HandFontWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(
             self,
-            "关于星笺",
-            "<h2>星笺</h2>"
-            "<p>手写图片生成器 · 让文字，带一点星光。</p>"
+            "关于千笔",
+            "<h2>千笔</h2>"
+            "<p>手写图片生成器 · 一字千面，笔笔不同。</p>"
             "<p>把想说的话，写成一页有温度的纸笺。<br>"
-            "星笺将文字化作手写模样，陪你写一封信、留一段诗，"
+            "千笔将文字化作手写模样，陪你写一封信、留一段诗，"
             "也收藏日常里微小而明亮的心事。</p>"
             "<p>挑选笔迹与纸张，调整墨色与留白，实时预览并导出图片；"
             "把喜欢的排版存为预设，留给下一次书写。</p>"
@@ -523,7 +600,7 @@ class HandFontWindow(QMainWindow):
         self.tabs.addTab(scroll, title)
         return layout
 
-    def add_control(self, form, key, label, low, high, step):
+    def add_control(self, form, key, label, low, high, step, with_slider=True):
         decimal = isinstance(step, float)
         spin = DecimalSpinBox() if decimal else QSpinBox()
         if decimal:
@@ -535,9 +612,7 @@ class HandFontWindow(QMainWindow):
         spin.setMinimumWidth(88)
         spin.valueChanged.connect(self.schedule_preview)
         self.controls[key] = spin
-        if decimal:
-            form.addRow(label, spin)
-        else:
+        if with_slider and not decimal:
             row = QHBoxLayout()
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(low, high)
@@ -554,30 +629,76 @@ class HandFontWindow(QMainWindow):
             row.addWidget(slider, 1)
             row.addWidget(spin)
             form.addRow(label, row)
+        else:
+            form.addRow(label, spin)
+
+    def set_night_mode(self, enabled):
+        self.night_mode = enabled
+        apply_theme(QApplication.instance(), enabled)
+        self.theme_button.setText("日间模式" if enabled else "夜间模式")
+        self.theme_button.setAccessibleName("切换日间模式" if enabled else "切换夜间模式")
+        self.view.setBackgroundBrush(QColor("#191821" if enabled else "#eeedf3"))
+
+    def update_reroll_button(self):
+        self.reroll_button.setEnabled(any(self.controls[key].value() for key in self.VARIATION))
+
+    def use_natural_variation(self):
+        for key, value in self.VARIATION.items():
+            self.controls[key].setValue(value)
+
+    def change_variation_seed(self):
+        seed = self.controls["seed"]
+        seed.setValue((seed.value() + 1) % (seed.maximum() + 1))
+
+    def reset_variation(self):
+        for key in (*self.VARIATION, "seed"):
+            self.controls[key].setValue(0)
 
     def update_character_count(self):
         self.character_count.setText(f"{len(self.text_edit.toPlainText()):,} 字")
 
     def choose_builtin_background(self):
         if not self._loading and self.paper_combo.currentData():
-            self.use_config(replace(self.current_config(), bg_path=self.paper_combo.currentData()))
-
-    def update_paper(self):
-        index = self.paper_combo.findData(self.config.bg_path)
-        if index < 0:
-            self.paper_combo.addItem(Path(self.config.bg_path).stem, self.config.bg_path)
-            index = self.paper_combo.count() - 1
-        self.paper_combo.setCurrentIndex(index)
-        thumbnail = QPixmap(self.config.bg_path)
-        if not thumbnail.isNull():
-            ratio = self.devicePixelRatioF()
-            thumbnail = thumbnail.scaled(
-                QSize(round(220 * ratio), round(200 * ratio)),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+            self.use_config(
+                replace(
+                    self.current_config(),
+                    bg_path=self.paper_combo.currentData(),
+                    pdf_page=1,
+                )
             )
-            thumbnail.setDevicePixelRatio(ratio)
-            self.paper_thumbnail.setPixmap(thumbnail)
+
+    def previous_pdf_page(self):
+        self.pdf_page_spin.stepDown()
+
+    def next_pdf_page(self):
+        self.pdf_page_spin.stepUp()
+
+    def update_paper(self, config):
+        paper, pages = background_page(config)
+        key = (paper.cacheKey(), config.pdf_page, self.devicePixelRatioF())
+        if key == self.paper_cache_key:
+            return
+        self.paper_cache_key = key
+        with QSignalBlocker(self.pdf_page_spin):
+            self.pdf_page_spin.setMaximum(pages)
+            self.pdf_page_spin.setValue(config.pdf_page)
+        self.pdf_navigation.setVisible(pages > 1)
+        self.pdf_page_count.setText(f"/ {pages} 页")
+        self.pdf_previous.setEnabled(config.pdf_page > 1)
+        self.pdf_next.setEnabled(config.pdf_page < pages)
+        self.paper_note.setText(
+            "PDF 按 144 DPI 载入，导出当前页。超大页面会等比缩小。"
+            if Path(config.bg_path).suffix.lower() == ".pdf"
+            else "导出尺寸与背景原图保持一致。"
+        )
+        ratio = self.devicePixelRatioF()
+        thumbnail = paper.scaled(
+            QSize(round(220 * ratio), round(200 * ratio)),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        thumbnail.setDevicePixelRatio(ratio)
+        self.paper_thumbnail.setPixmap(QPixmap.fromImage(thumbnail))
 
     def update_ink(self):
         self.color_button.setText(self.config.font_color)
@@ -586,6 +707,8 @@ class HandFontWindow(QMainWindow):
         )
 
     def apply_config(self, config):
+        if Path(config.bg_path).suffix.lower() != ".pdf" and config.pdf_page != 1:
+            config = replace(config, pdf_page=1)
         self._loading = True
         self.config = config
         self.background_label.setText(f"背景：{Path(config.bg_path).name}")
@@ -596,7 +719,12 @@ class HandFontWindow(QMainWindow):
             index = self.font_combo.count() - 1
         self.font_combo.setCurrentIndex(index)
         self.update_ink()
-        self.update_paper()
+        index = self.paper_combo.findData(config.bg_path)
+        if index < 0:
+            self.paper_combo.addItem(Path(config.bg_path).stem, config.bg_path)
+            index = self.paper_combo.count() - 1
+        self.paper_combo.setCurrentIndex(index)
+        self.pdf_page_spin.setMaximum(max(self.pdf_page_spin.maximum(), config.pdf_page))
         self.text_edit.setPlainText(config.text)
         for key, control in self.controls.items():
             control.setValue(getattr(config, key))
@@ -620,11 +748,19 @@ class HandFontWindow(QMainWindow):
         try:
             config = self.current_config()
             image = render_image(config)
+            self.update_paper(config)
         except (OSError, ValueError) as exc:
             self.statusBar().showMessage(f"预览失败：{exc}")
             return False
+        self.show_preview(config, image)
+        return True
+
+    def show_preview(self, config, image):
+        resize = self.image is not None and self.image.size() != image.size()
         self.config, self.image = config, image
         self.view.set_image(image)
+        if resize and self.view.auto_fit:
+            self.view.fit_page()
         self.view.region.setRect(config.x, config.y, config.rect_width, config.rect_height)
         self.canvas_size.setText(f"{image.width()} × {image.height()} px")
         for key, extent in (
@@ -635,27 +771,34 @@ class HandFontWindow(QMainWindow):
         ):
             self.sliders[key].setMaximum(max(extent, self.controls[key].value()))
         self.statusBar().showMessage("就绪 · 预览已更新")
-        return True
 
     def use_config(self, config):
         try:
-            render_image(config)
+            image = render_image(config)
+            self.update_paper(config)
         except (OSError, ValueError) as exc:
+            with QSignalBlocker(self.paper_combo):
+                self.paper_combo.setCurrentIndex(self.paper_combo.findData(self.config.bg_path))
             QMessageBox.warning(self, "无法加载", str(exc))
             return
         self.apply_config(config)
-        self.update_preview()
+        self.render_timer.stop()
+        current = self.current_config()
+        if current == config:
+            self.show_preview(config, image)
+        else:
+            self.update_preview()
         self.view.fit_page()
 
     def choose_background(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择背景", "", IMAGE_FILTER)
         if path:
-            self.use_config(replace(self.current_config(), bg_path=path))
+            self.use_config(replace(self.current_config(), bg_path=path, pdf_page=1))
 
     def create_background(self):
         dialog = ImageCreator(self)
         dialog.created.connect(
-            lambda path: self.use_config(replace(self.current_config(), bg_path=path))
+            lambda path: self.use_config(replace(self.current_config(), bg_path=path, pdf_page=1))
         )
         dialog.exec()
 
@@ -682,7 +825,7 @@ class HandFontWindow(QMainWindow):
     def write_preset(self):
         if not self.update_preview():
             return
-        path = choose_save_path(self, "保存预设", "星笺.json", "JSON (*.json)")
+        path = choose_save_path(self, "保存预设", "千笔.json", "JSON (*.json)")
         if path:
             try:
                 save_preset(self.config, path)
@@ -694,7 +837,7 @@ class HandFontWindow(QMainWindow):
         if not self.update_preview():
             QMessageBox.warning(self, "无法导出", self.statusBar().currentMessage())
             return
-        path = choose_save_path(self, "导出图片", "星笺.png", SAVE_FILTER)
+        path = choose_save_path(self, "导出图片", "千笔.png", SAVE_FILTER)
         if path:
             try:
                 save_image(self.image, path, overwrite=True)
@@ -705,8 +848,8 @@ class HandFontWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setApplicationName("星笺")
-    app.setApplicationDisplayName("星笺")
+    app.setApplicationName("千笔")
+    app.setApplicationDisplayName("千笔")
     viewer = HandFontWindow()
     viewer.show()
     sys.exit(app.exec())

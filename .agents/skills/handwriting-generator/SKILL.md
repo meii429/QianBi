@@ -1,11 +1,11 @@
 ---
 name: handwriting-generator
-description: 使用星笺将文字或文本文件生成手写图片、调整字体与纸张排版、复用 JSON 预设；也用于修改星笺（HandwritingGenerator）的 GUI、CLI 或本地 MCP 渲染功能。
+description: 使用千笔将文字或文本文件生成手写图片、调整字体与纸张排版、复用 JSON 预设；也用于修改千笔（QianBi）的 GUI、CLI 或本地 MCP 渲染功能。
 ---
 
-# 星笺 · HandwritingGenerator
+# 千笔 · QianBi
 
-让文字，带一点星光。星笺是一款本地手写图片生成器；仓库与 skill 标识继续使用 `HandwritingGenerator` / `handwriting-generator`。
+一字千面，笔笔不同。千笔是一款本地手写图片生成器；仓库名为 `QianBi`，skill 标识为 `handwriting-generator`。
 
 本项目的 GUI、CLI 和 MCP 共用 `rendering.py`。在仓库根目录操作；从别处执行时使用 `uv --directory <仓库绝对路径> run …`。
 
@@ -17,6 +17,7 @@ description: 使用星笺将文字或文本文件生成手写图片、调整字�
 - `uv run python cli.py render --text '你好，世界' --output outputs/handwriting.png` 无界面生成图片。
 - 长文本优先保存为 UTF-8 文件，再传 `--text-file <路径>`，避免 shell 引号问题。
 - 用 `--save-preset outputs/style.json` 保存文字与排版；下次用 `--preset outputs/style.json`，并用 `--text` 或 `--text-file` 替换文字。
+- 以 PDF 为背景时，用 `--background paper.pdf --pdf-page 2` 选择第 2 页。MCP 和预设字段为 `bg_path`、`pdf_page`，默认第 1 页。导出当前页合成图，复用预设时需保留原文件。
 - 更多参数查看 `uv run python cli.py render --help`。字号单位 pt，坐标和区域宽高单位 px，字距为附加 em，行距为倍数。
 - 渲染保持背景尺寸，超出文字矩形的内容会被裁切；长文本需检查输出，调整区域、字号或拆成多张。工具不会自动分页。
 - 输出默认不覆盖已有文件。预设也包含文字，作为风格复用时注意替换原文。

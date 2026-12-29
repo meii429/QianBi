@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import random
 import sys
 import threading
 from collections import OrderedDict
@@ -10,11 +11,12 @@ from dataclasses import asdict, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
-from PyQt6.QtCore import QIODevice, QRectF, QSaveFile
+from PyQt6.QtCore import QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt
 from PyQt6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
+    QGlyphRun,
     QGuiApplication,
     QImage,
     QImageReader,
@@ -23,8 +25,10 @@ from PyQt6.QtGui import (
     QTextBlockFormat,
     QTextCursor,
     QTextDocument,
+    QTextLayout,
     QTextOption,
 )
+from PyQt6.QtPdf import QPdfDocument
 
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 MAX_PIXELS = 32_000_000
@@ -52,6 +56,14 @@ class RenderConfig:
     line_spacing: float = 1.4
     rect_width: int = 560
     rect_height: int = 850
+    offset_x: int = 0
+    offset_y: int = 0
+    size_jitter: int = 0
+    jitter_x: int = 0
+    jitter_y: int = 0
+    stroke_jitter: int = 0
+    seed: int = 0
+    pdf_page: int = 1
 
 
 def ensure_application(headless=False):
@@ -60,7 +72,9 @@ def ensure_application(headless=False):
     if threading.current_thread() is not threading.main_thread():
         raise ValueError("Qt rendering must run on the main thread")
     if QGuiApplication.instance() is None:
-        if headless:
+        # Windows' offscreen plugin uses different glyph metrics than the
+        # desktop. QGuiApplication alone creates no windows on the native backend.
+        if headless and sys.platform != "win32":
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         _application = QGuiApplication([])
     return QGuiApplication.instance()
@@ -78,6 +92,14 @@ def _validate(config):
         "y": (0, MAX_DIMENSION),
         "rect_width": (1, MAX_DIMENSION),
         "rect_height": (1, MAX_DIMENSION),
+        "offset_x": (-MAX_DIMENSION, MAX_DIMENSION),
+        "offset_y": (-MAX_DIMENSION, MAX_DIMENSION),
+        "size_jitter": (0, 30),
+        "jitter_x": (0, 50),
+        "jitter_y": (0, 50),
+        "stroke_jitter": (0, 10),
+        "seed": (0, 2_147_483_647),
+        "pdf_page": (1, 2_147_483_647),
     }
     for name, (minimum, maximum) in ranges.items():
         value = getattr(config, name)
@@ -109,8 +131,60 @@ def _file_key(path):
     return str(path), stat.st_mtime_ns, stat.st_size
 
 
+def _pdf_error(error, path):
+    detail = {
+        QPdfDocument.Error.FileNotFound: "文件不存在",
+        QPdfDocument.Error.InvalidFileFormat: "文件损坏或不是有效的 PDF",
+        QPdfDocument.Error.IncorrectPassword: "PDF 已加密，需要密码",
+        QPdfDocument.Error.UnsupportedSecurityScheme: "PDF 使用了不支持的加密方式",
+    }.get(error, "无法读取 PDF")
+    raise ValueError(f"{detail}：{path}")
+
+
+def _load_pdf(path):
+    document = QPdfDocument(None)
+    error = document.load(path)
+    if error != QPdfDocument.Error.None_ or document.status() != QPdfDocument.Status.Ready:
+        _pdf_error(error if error != QPdfDocument.Error.None_ else document.error(), path)
+    if document.pageCount() < 1:
+        _pdf_error(QPdfDocument.Error.InvalidFileFormat, path)
+    return document
+
+
+def _pdf_background(path, number):
+    document = _load_pdf(path)
+    try:
+        count = document.pageCount()
+        if not 1 <= number <= count:
+            raise ValueError(f"PDF 页码超出范围：第 {number} 页，共 {count} 页")
+        size = document.pagePointSize(number - 1)
+        w, h = size.width(), size.height()
+        if not (0 < w < math.inf and 0 < h < math.inf):
+            raise ValueError("PDF 页面尺寸无效")
+        # Two pixels per point = 144 dpi. Keep the aspect ratio at either limit.
+        scale = min(2.0, MAX_DIMENSION / max(w, h), math.sqrt(MAX_PIXELS / w / h))
+        width, height = max(1, int(w * scale + 0.5)), max(1, int(h * scale + 0.5))
+        if width * height > MAX_PIXELS:
+            width, height = int(w * scale), int(h * scale)
+        page = document.render(number - 1, QSize(width, height))
+        if page.isNull():
+            _pdf_error(document.error(), path)
+        paper = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        paper.fill(QColor("white"))
+        painter = QPainter(paper)
+        try:
+            painter.drawImage(0, 0, page)
+        finally:
+            painter.end()
+        return paper, count
+    finally:
+        document.close()
+
+
 @lru_cache(maxsize=2)
-def _background(path, modified, size):
+def _background(path, modified, size, pdf_page):
+    if Path(path).suffix.lower() == ".pdf":
+        return _pdf_background(path, pdf_page)
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     dimensions = reader.size()
@@ -122,7 +196,14 @@ def _background(path, modified, size):
     image = reader.read()
     if image.isNull():
         raise ValueError(f"Cannot read background image: {reader.errorString()}")
-    return image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    return image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied), 1
+
+
+def background_page(config):
+    """Return the unmarked paper and page count. QImage detaches on first write."""
+    ensure_application()
+    image, count = _background(*_file_key(config.bg_path), config.pdf_page)
+    return QImage(image), count
 
 
 def _font_family(path):
@@ -168,11 +249,94 @@ def _document(config):
     return document
 
 
+def _vary_outline(path, em, strength, rng):
+    """Move nearby Bézier points together, keeping shared contour endpoints closed."""
+    amplitude = em * strength / 100
+    grid = [
+        (rng.uniform(-amplitude, amplitude), rng.uniform(-amplitude, amplitude)) for _ in range(16)
+    ]
+    bounds = path.controlPointRect()
+    # A minimum span keeps narrow strokes and punctuation from folding over.
+    span = max(em, bounds.width(), bounds.height())
+    cx, cy = bounds.center().x(), bounds.center().y()
+    step = 3 / span
+    path.setFillRule(Qt.FillRule.WindingFill)
+    for index in range(path.elementCount()):
+        point = path.elementAt(index)
+        x = (point.x - cx) * step + 1.5
+        y = (point.y - cy) * step + 1.5
+        col, row = min(int(x), 2), min(int(y), 2)
+        u, v = x - col, y - row
+        cell = row * 4 + col
+        a, b = grid[cell], grid[cell + 1]
+        c, d = grid[cell + 4], grid[cell + 5]
+        dx = (1 - v) * ((1 - u) * a[0] + u * b[0]) + v * ((1 - u) * c[0] + u * d[0])
+        dy = (1 - v) * ((1 - u) * a[1] + u * b[1]) + v * ((1 - u) * c[1] + u * d[1])
+        path.setElementPositionAt(index, point.x + dx, point.y + dy)
+
+
+def _draw_run(painter, run, origin, block_start, config, visible):
+    font = run.rawFont()
+    single = QGlyphRun()
+    single.setRawFont(font)
+    single.setPositions([QPointF()])
+    ink = painter.pen().brush()
+    for glyph, position, index in zip(run.glyphIndexes(), run.positions(), run.stringIndexes()):
+        anchor = origin + position
+        if not visible.contains(anchor):
+            continue
+        # Qt reports UTF-16 cluster offsets. Repeated letters get distinct seeds,
+        # combining marks share their base's variation, and wrapping stays stable.
+        rng = random.Random((config.seed << 32) | (block_start + index))
+        scale = 1 + rng.uniform(-1, 1) * config.size_jitter / 100
+        dx = rng.uniform(-1, 1) * config.jitter_x
+        dy = rng.uniform(-1, 1) * config.jitter_y
+        center = font.boundingRect(glyph).center()
+        painter.save()
+        painter.translate(anchor + QPointF(dx, dy) + center * (1 - scale))
+        painter.scale(scale, scale)
+        outline = font.pathForGlyph(glyph) if config.stroke_jitter else None
+        if outline is not None and not outline.isEmpty():
+            _vary_outline(outline, font.pixelSize(), config.stroke_jitter, rng)
+            painter.fillPath(outline, ink)
+        else:
+            # Also covers fonts with bitmap-only glyphs.
+            single.setGlyphIndexes([glyph])
+            painter.drawGlyphRun(QPointF(), single)
+        painter.restore()
+
+
+def _draw_handwriting(painter, document, config, clip):
+    """Reuse Qt's shaping, fallback fonts, line breaks and baseline positions."""
+    painter.setPen(QColor(config.font_color))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    retrieve = QTextLayout.GlyphRunRetrievalFlag.RetrieveAll
+    margin = 2 * config.font_size * 96 / 72 + max(config.jitter_x, config.jitter_y)
+    visible = clip.adjusted(-margin, -margin, margin, margin)
+    block = document.begin()
+    while block.isValid():
+        bounds = document.documentLayout().blockBoundingRect(block)
+        if bounds.top() > visible.bottom():
+            break
+        if bounds.bottom() >= visible.top():
+            layout = block.layout()
+            origin = layout.position()
+            for i in range(layout.lineCount()):
+                line = layout.lineAt(i)
+                baseline = origin.y() + line.y() + line.ascent()
+                if baseline > visible.bottom():
+                    return
+                if baseline < visible.top():
+                    continue
+                for run in line.glyphRuns(line.textStart(), line.textLength(), retrieve):
+                    _draw_run(painter, run, origin, block.position(), config, visible)
+        block = block.next()
+
+
 def render_image(config):
     """Render literal text clipped to its rectangle, retaining the background size."""
     _validate(config)
-    ensure_application()
-    image = _background(*_file_key(config.bg_path)).copy()
+    image, _ = background_page(config)
     image.setDotsPerMeterX(3780)
     image.setDotsPerMeterY(3780)
     document = _document(config)
@@ -183,7 +347,17 @@ def render_image(config):
         painter.translate(config.x, config.y)
         clip = QRectF(0, 0, config.rect_width, config.rect_height)
         painter.setClipRect(clip)
-        document.drawContents(painter, clip)
+        painter.translate(config.offset_x, config.offset_y)
+        clip.translate(-config.offset_x, -config.offset_y)
+        if config.size_jitter or config.jitter_x or config.jitter_y or config.stroke_jitter:
+            page = QRectF(image.rect()).translated(
+                -config.x - config.offset_x, -config.y - config.offset_y
+            )
+            visible = clip.intersected(page)
+            if not visible.isEmpty():
+                _draw_handwriting(painter, document, config, visible)
+        else:
+            document.drawContents(painter, clip)
     finally:
         painter.end()
     return image

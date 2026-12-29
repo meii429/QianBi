@@ -33,7 +33,11 @@ class MCPTests(unittest.TestCase):
                     self.assertFalse(assets.isError)
                     result = await session.call_tool(
                         "render_handwriting",
-                        {"text": "你好 MCP", "output_path": "nested/hello.png"},
+                        {
+                            "text": "你好 MCP",
+                            "output_path": "nested/hello.png",
+                            "options": {"stroke_jitter": 5, "offset_y": -2, "seed": 7},
+                        },
                     )
                     self.assertFalse(result.isError, result)
                     output = output_dir / "nested/hello.png"
@@ -44,6 +48,19 @@ class MCPTests(unittest.TestCase):
                     )
                     self.assertTrue(duplicate.isError)
                     self.assertEqual(output.read_bytes(), original)
+                    pdf_result = await session.call_tool(
+                        "render_handwriting",
+                        {
+                            "text": "第二页",
+                            "output_path": "nested/pdf-page.png",
+                            "options": {
+                                "bg_path": str(root / "paper.pdf"),
+                                "pdf_page": 2,
+                            },
+                        },
+                    )
+                    self.assertFalse(pdf_result.isError, pdf_result)
+                    self.assertTrue((output_dir / "nested/pdf-page.png").is_file())
                     escaped = await session.call_tool(
                         "render_handwriting", {"text": "escape", "output_path": "../outside.png"}
                     )
@@ -51,6 +68,10 @@ class MCPTests(unittest.TestCase):
                     self.assertFalse((root / "outside.png").exists())
 
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "paper.pdf").write_bytes(
+                (Path(__file__).parent / "fixtures/two-pages.pdf").read_bytes()
+            )
             asyncio.run(asyncio.wait_for(scenario(directory), timeout=30))
 
 
