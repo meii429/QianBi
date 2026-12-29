@@ -1336,7 +1336,7 @@ impl eframe::App for Editor {
             }
         }
         egui::Window::new("关于千笔").open(&mut self.about).collapsible(false).resizable(false).default_width(340.0).show(ctx, |ui| {
-            ui.heading(RichText::new("千笔").color(ink_color(self.dark_mode)));
+            ui.heading(RichText::new(concat!("千笔 v", env!("CARGO_PKG_VERSION"))).color(ink_color(self.dark_mode)));
             ui.label(TAGLINE);
             ui.add_space(12.0);
             ui.label("把想说的话，写成一页有温度的纸笺。挑一种合心意的笔迹，慢慢调整字句之间的距离，收藏日常里微小而明亮的心事。");

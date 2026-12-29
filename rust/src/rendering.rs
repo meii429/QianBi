@@ -13,6 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use fontdue::{Font, FontSettings, Metrics};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Pixel, Rgba, RgbaImage};
+use rustybuzz::ttf_parser::name_id;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -369,6 +370,7 @@ impl Renderer {
             .font
             .horizontal_line_metrics(px)
             .context("字体缺少横排度量")?;
+        let spacing = LetterSpacing::new(&face, config, px);
         let line_height = metrics.new_line_size * config.line_spacing;
         let color = parse_color(&config.font_color)?;
         let mut baseline = metrics.ascent;
@@ -384,13 +386,7 @@ impl Renderer {
             .replace('\t', "    ");
         let mut text_offset = 0_u32;
         'paragraphs: for paragraph in text.split('\n') {
-            for line in wrap_lines(
-                paragraph,
-                &face,
-                px,
-                config.font_spacing,
-                config.rect_width as f32,
-            ) {
+            for line in wrap_lines(paragraph, &face, px, spacing, config.rect_width as f32) {
                 if baseline - metrics.ascent >= bottom {
                     break 'paragraphs;
                 }
@@ -402,6 +398,7 @@ impl Renderer {
                         &loaded.font,
                         &face,
                         &line,
+                        spacing,
                         baseline,
                         &local,
                         color,
@@ -441,18 +438,60 @@ impl Renderer {
     }
 }
 
-fn shape(text: &str, face: &rustybuzz::Face<'_>, letter_spacing: f32) -> rustybuzz::GlyphBuffer {
+fn shape(text: &str, face: &rustybuzz::Face<'_>, spacing: LetterSpacing) -> rustybuzz::GlyphBuffer {
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
     // Letter spacing applies between grapheme clusters, so discretionary
     // ligatures must not swallow their spacing slots.
-    let features = if letter_spacing != 0.0 {
+    let features = if spacing.latin != 0.0 {
         vec!["liga=0".parse().unwrap(), "clig=0".parse().unwrap()]
     } else {
         Vec::new()
     };
     rustybuzz::shape(face, &features, buffer)
+}
+
+#[derive(Clone, Copy)]
+struct LetterSpacing {
+    regular: f32,
+    latin: f32,
+}
+
+impl LetterSpacing {
+    fn new(face: &rustybuzz::Face<'_>, config: &RenderConfig, px: f32) -> Self {
+        let regular = config.font_spacing * px;
+        // Match the face itself so renamed copies and built-in presets behave alike.
+        let wujia = face.names().into_iter().any(|name| {
+            name.name_id == name_id::POST_SCRIPT_NAME
+                && name.to_string().as_deref() == Some("WuJiaRui")
+        });
+        let latin = if wujia {
+            // WuJiaRui's 'a' and 'j' overhang their advances by 42 and 90
+            // units per 1000 em. Allow for rounding, bold and both neighbours'
+            // variations. Use a fixed gap per style so rerolling keeps line breaks.
+            let overhang = 0.132 * px + 1.0;
+            let scaling = 0.6 * px * config.size_jitter as f32 / 100.0;
+            let movement = config.jitter_x as f32 + px * config.stroke_jitter as f32 / 100.0;
+            regular.max(overhang + scaling + 2.0 * movement + bold_pixels(config, px) as f32)
+        } else {
+            regular
+        };
+        Self { regular, latin }
+    }
+
+    fn between(self, text: &str, left: usize, right: usize) -> f32 {
+        let bytes = text.as_bytes();
+        if bytes[left].is_ascii_alphanumeric() || bytes[right].is_ascii_alphanumeric() {
+            self.latin
+        } else {
+            self.regular
+        }
+    }
+}
+
+fn bold_pixels(config: &RenderConfig, px: f32) -> i32 {
+    ((config.font_weight.saturating_sub(400) as f32 / 500.0) * px * 0.035).round() as i32
 }
 
 /// Wrap at Unicode word boundaries, falling back to complete grapheme clusters
@@ -461,7 +500,7 @@ fn wrap_lines(
     text: &str,
     face: &rustybuzz::Face<'_>,
     px: f32,
-    spacing: f32,
+    spacing: LetterSpacing,
     width: f32,
 ) -> Vec<String> {
     if text.is_empty() {
@@ -481,7 +520,7 @@ fn wrap_lines(
                 .range(start..end)
                 .map(|(_, advance)| *advance)
                 .sum::<f32>();
-            (start, end, advance + spacing * px)
+            (start, end, advance)
         })
         .collect();
     let breaks: HashSet<usize> = unicode_linebreak::linebreaks(text)
@@ -494,9 +533,12 @@ fn wrap_lines(
         let mut cursor = start;
         let mut last_break = None;
         while cursor < units.len() {
+            if cursor > start {
+                pen += spacing.between(text, units[cursor - 1].0, units[cursor].0);
+            }
             let next = pen + units[cursor].2;
             // Keep at least one cluster so even a very narrow region advances.
-            if next - spacing * px > width && cursor > start {
+            if next > width && cursor > start {
                 break;
             }
             pen = next;
@@ -523,6 +565,7 @@ fn draw_line(
     font: &Font,
     face: &rustybuzz::Face<'_>,
     text: &str,
+    spacing: LetterSpacing,
     baseline: f32,
     config: &RenderConfig,
     color: [u8; 4],
@@ -532,11 +575,10 @@ fn draw_line(
 ) {
     let px = config.font_size as f32 * 96.0 / 72.0;
     let scale = px / face.units_per_em() as f32;
-    let shaped = shape(text, face, config.font_spacing);
+    let shaped = shape(text, face, spacing);
     let mut pen = 0.0;
     let mut previous_cluster = None;
-    let bold =
-        ((config.font_weight.saturating_sub(400) as f32 / 500.0) * px * 0.035).round() as i32;
+    let bold = bold_pixels(config, px);
     let amplitude = px * config.stroke_jitter as f32 / 100.0;
     let pad = amplitude.ceil() as i32;
     // Sample deformed letters from a double-resolution raster. Round both
@@ -549,10 +591,11 @@ fn draw_line(
         (edge, extent, inset as f32)
     };
     for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-        if previous_cluster.is_some_and(|cluster| cluster != info.cluster) {
-            pen += config.font_spacing * px;
+        let cluster = info.cluster as usize;
+        if let Some(previous) = previous_cluster.filter(|&index| index != cluster) {
+            pen += spacing.between(text, previous, cluster);
         }
-        previous_cluster = Some(info.cluster);
+        previous_cluster = Some(cluster);
         // Use the source cluster rather than the glyph ID or visible line number:
         // combining marks stay together and reflow does not reroll the handwriting.
         let key = u64::from(config.seed) << 32 | u64::from(text_offset + info.cluster);
@@ -911,18 +954,72 @@ mod tests {
     fn wrapping_preserves_all_text_and_latin_words() {
         let bytes = assets::font_bytes("builtin:fonts/hand.ttf").unwrap();
         let face = rustybuzz::Face::from_slice(&bytes, 0).unwrap();
+        let spacing = LetterSpacing::new(&face, &sample(), 32.0);
         for text in [
             "hello world 你好世界",
             "averylongwordwithoutspaces",
             "  a <b> & c  ",
             "e\u{301}e\u{301}e\u{301}",
         ] {
-            let lines = wrap_lines(text, &face, 32.0, 0.1, 30.0);
+            let lines = wrap_lines(text, &face, 32.0, spacing, 30.0);
             assert_eq!(lines.concat(), text);
             assert!(lines.len() > 1);
             assert!(lines.iter().all(|line| !line.starts_with('\u{301}')));
         }
-        assert_eq!(wrap_lines("", &face, 32.0, 0.1, 90.0), vec![""]);
+        assert_eq!(wrap_lines("", &face, 32.0, spacing, 90.0), vec![""]);
+    }
+
+    #[test]
+    fn wujia_alphanumerics_keep_separate_ink_and_wrap_at_the_drawn_width() {
+        let mut config = RenderConfig {
+            font_path: "builtin:fonts/未知手写体_1.ttf".into(),
+            text: "0123456789aAjtMW1l".into(),
+            font_size: 24,
+            bg_path: "solid:#ffffff:640:180".into(),
+            rect_width: 640,
+            rect_height: 180,
+            x: 0,
+            y: 0,
+            ..sample()
+        };
+        let bytes = assets::font_bytes(&config.font_path).unwrap();
+        let face = rustybuzz::Face::from_slice(&bytes, 0).unwrap();
+        let mut renderer = Renderer::default();
+        for spacing in [0.1, 0.0, -0.2, -0.35] {
+            config.font_spacing = spacing;
+            for natural in [false, true] {
+                config.size_jitter = if natural { 6 } else { 0 };
+                config.stroke_jitter = if natural { 3 } else { 0 };
+                config.jitter_x = u32::from(natural);
+                let image = renderer.render(&config).unwrap();
+                let mut previous = false;
+                let mut groups = 0;
+                for x in 0..image.width() {
+                    let ink = (0..image.height()).any(|y| image[(x, y)][0] < 165);
+                    if ink && !previous {
+                        groups += 1;
+                    }
+                    previous = ink;
+                }
+                assert_eq!(
+                    groups,
+                    config.text.len(),
+                    "spacing {spacing}, natural {natural}"
+                );
+            }
+        }
+        let spacing = LetterSpacing::new(&face, &config, 32.0);
+        assert_eq!(spacing.between("文字", 0, 3), config.font_spacing * 32.0);
+        let lines = wrap_lines("111111", &face, 32.0, spacing, 40.0);
+        assert_eq!(lines, ["111", "111"]);
+        config.text = "111111".into();
+        config.rect_width = 40;
+        let wrapped = renderer.render(&config).unwrap();
+        assert!(wrapped.rows().skip(48).flatten().any(|p| p[0] < 165));
+        let other = assets::font_bytes("builtin:fonts/hand.ttf").unwrap();
+        let other = rustybuzz::Face::from_slice(&other, 0).unwrap();
+        let original = LetterSpacing::new(&other, &config, 32.0);
+        assert_eq!(original.between("a1", 0, 1), config.font_spacing * 32.0);
     }
 
     #[test]

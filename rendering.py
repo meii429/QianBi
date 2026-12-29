@@ -11,11 +11,12 @@ from dataclasses import asdict, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
-from PyQt6.QtCore import QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt
+from PyQt6.QtCore import QIODevice, QPointF, QRectF, QRegularExpression, QSaveFile, QSize, Qt
 from PyQt6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
+    QFontMetricsF,
     QGlyphRun,
     QGuiApplication,
     QImage,
@@ -23,6 +24,7 @@ from PyQt6.QtGui import (
     QImageWriter,
     QPainter,
     QTextBlockFormat,
+    QTextCharFormat,
     QTextCursor,
     QTextDocument,
     QTextLayout,
@@ -221,6 +223,60 @@ def _font_family(path):
     return _fonts[key][1]
 
 
+@lru_cache(maxsize=128)
+def _minimum_latin_spacing(family, point_size, weight, size_jitter, jitter_x, stroke_jitter):
+    """Keep this script font's ASCII ink bounds from colliding at tight spacing."""
+    font = QFont(family)
+    font.setPointSize(point_size)
+    font.setWeight(QFont.Weight(weight))
+    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0)
+    metrics = QFontMetricsF(font)
+    characters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    scale_min = 1 - size_jitter / 100
+    scale_max = 1 + size_jitter / 100
+    right_overhangs = []
+    left_bearings = []
+    for character in characters:
+        bounds = metrics.tightBoundingRect(character)
+        center = metrics.boundingRect(character).center().x()
+        advance = metrics.horizontalAdvance(character)
+        for scale in (scale_min, scale_max):
+            right_overhangs.append(center + (bounds.right() - center) * scale - advance)
+            left_bearings.append(center + (bounds.left() - center) * scale)
+    em = point_size * 96 / 72
+    stroke_margin = 2 * em * stroke_jitter / 100
+    return max(0, max(right_overhangs) - min(left_bearings) + 2 * jitter_x + stroke_margin + 0.5)
+
+
+def _space_wujia_runs(document, font, config):
+    # Qt applies letter spacing after a character. Include the character before
+    # each run so that dates and mixed Chinese/Latin text have a gap on both sides.
+    runs = QRegularExpression(r"[^\r\n]?[A-Za-z0-9]+").globalMatch(document.toPlainText())
+    if not runs.hasNext():
+        return
+    minimum = _minimum_latin_spacing(
+        font.family(),
+        config.font_size,
+        config.font_weight,
+        config.size_jitter,
+        config.jitter_x,
+        config.stroke_jitter,
+    )
+    if font.letterSpacing() >= minimum:
+        return
+    spacing = QTextCharFormat()
+    spacing.setFontLetterSpacingType(QFont.SpacingType.AbsoluteSpacing)
+    spacing.setFontLetterSpacing(minimum)
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    while runs.hasNext():
+        match = runs.next()
+        cursor.setPosition(match.capturedStart())
+        cursor.setPosition(match.capturedEnd(), QTextCursor.MoveMode.KeepAnchor)
+        cursor.mergeCharFormat(spacing)
+    cursor.endEditBlock()
+
+
 def _document(config):
     font = QFont(_font_family(config.font_path))
     font.setPointSize(config.font_size)
@@ -245,6 +301,8 @@ def _document(config):
     character = cursor.charFormat()
     character.setForeground(QColor(config.font_color))
     cursor.mergeCharFormat(character)
+    if font.family().casefold() in {"wujiarui", "钟齐吴嘉睿手写字"}:
+        _space_wujia_runs(document, font, config)
     document.setTextWidth(config.rect_width)
     return document
 

@@ -2,12 +2,13 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import json
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtGui import QColor, QImage
+from PyQt6.QtGui import QColor, QImage, QTextCursor
 
 from rendering import (
     RenderConfig,
@@ -132,6 +133,42 @@ class RenderingTests(unittest.TestCase):
         self.assertNotEqual(image, empty)
         for x, y, w, h in ((0, 0, 240, 10), (0, 48, 240, 132), (0, 0, 10, 180), (210, 0, 30, 180)):
             self.assertEqual(image.copy(x, y, w, h), empty.copy(x, y, w, h))
+
+    def test_wujia_spacing_in_mixed_text_and_legacy_presets(self):
+        def gap_after(document, position):
+            cursor = QTextCursor(document)
+            cursor.setPosition(position + 1)
+            return cursor.charFormat().font().letterSpacing()
+
+        preset = self.directory / "legacy.json"
+        preset.write_text(
+            json.dumps(
+                {
+                    "font_path": str(resource_path("fonts/未知手写体_1.ttf")),
+                    "text": "编号2026-12-29 A1b2C3\r\n😀jjtt",
+                    "font_spacing": -0.2,
+                    "rect_width": 160,
+                }
+            ),
+            encoding="utf-8",
+        )
+        legacy = load_preset(preset)
+        for requested in (0.1, 0, -0.2, -0.35):
+            with self.subTest(spacing=requested):
+                config = replace(legacy, font_spacing=requested)
+                document = _document(config)
+                self.assertEqual(document.toPlainText(), config.text.replace("\r\n", "\n"))
+                self.assertAlmostEqual(gap_after(document, 0), requested * 32, delta=0.02)
+                # Include both hyphens and the final letter after a UTF-16 surrogate pair.
+                for index in (1, 2, 6, 9, 13, 14, document.characterCount() - 2):
+                    self.assertGreater(gap_after(document, index), 0)
+                document.documentLayout().documentSize()
+                self.assertGreater(document.begin().layout().lineCount(), 1)
+                natural = _document(replace(config, size_jitter=6, jitter_x=1, stroke_jitter=3))
+                self.assertGreater(gap_after(natural, 2), gap_after(document, 2))
+
+        ordinary = _document(replace(self.config, text="A1b2C3", font_spacing=-0.2))
+        self.assertAlmostEqual(gap_after(ordinary, 0), -6.4, delta=0.02)
 
     def test_preset_roundtrip_and_relative_resources(self):
         path = self.directory / "preset.json"
