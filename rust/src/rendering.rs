@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Cursor, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -183,6 +184,7 @@ struct LoadedFont {
 pub struct RenderLayers {
     pub background: Arc<RgbaImage>,
     pub text: Arc<RgbaImage>,
+    pub hits: Arc<[TextHit]>,
 }
 
 impl RenderLayers {
@@ -222,6 +224,34 @@ struct CachedText {
     config: RenderConfig,
     dimensions: (u32, u32),
     image: Arc<RgbaImage>,
+    hits: Arc<[TextHit]>,
+}
+
+/// A shaped cluster's original UTF-8 byte range and visible ink box, relative
+/// to the text layer. The upper bound is exclusive, like an image crop.
+#[derive(Clone, Debug)]
+pub struct TextHit {
+    pub source: Range<usize>,
+    pub line: usize,
+    pub min: [u32; 2],
+    pub max: [u32; 2],
+}
+
+/// Keep shaping and variation seeds in normalized coordinates, but edits in
+/// source coordinates. A tab expands to four spaces, a CRLF to one newline.
+fn layout_text(source: &str) -> (String, Vec<usize>) {
+    let mut text = String::with_capacity(source.len());
+    let mut offsets = Vec::with_capacity(source.len() + 1);
+    for (index, cluster) in source.grapheme_indices(true) {
+        text.push_str(match cluster {
+            "\r\n" | "\r" | "\u{2028}" | "\u{2029}" => "\n",
+            "\t" => "    ",
+            _ => cluster,
+        });
+        offsets.resize(text.len(), index);
+    }
+    offsets.push(source.len());
+    (text, offsets)
 }
 
 #[derive(Default)]
@@ -333,11 +363,13 @@ impl Renderer {
                     config: local,
                     dimensions,
                     image: Arc::new(RgbaImage::new(1, 1)),
+                    hits: Arc::default(),
                 });
             }
             return Ok(RenderLayers {
                 background,
                 text: Arc::clone(&self.text.as_ref().unwrap().image),
+                hits: Arc::default(),
             });
         }
         let font_key = asset_key(&config.font_path)?;
@@ -359,6 +391,7 @@ impl Renderer {
                 return Ok(RenderLayers {
                     background,
                     text: Arc::clone(&cached.image),
+                    hits: Arc::clone(&cached.hits),
                 });
             }
         }
@@ -378,13 +411,9 @@ impl Renderer {
         let vertical_margin = px * (config.size_jitter + config.stroke_jitter) as f32 / 100.0
             + config.jitter_y as f32;
         let bottom = image.height() as f32 - config.offset_y as f32 + vertical_margin;
-        let mut ink_extent = (1, 1);
-        let text = config
-            .text
-            .replace("\r\n", "\n")
-            .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
-            .replace('\t', "    ");
-        let mut text_offset = 0_u32;
+        let (text, offsets) = layout_text(&config.text);
+        let mut hits = Vec::new();
+        let mut text_offset = 0;
         'paragraphs: for paragraph in text.split('\n') {
             for line in wrap_lines(paragraph, &face, px, spacing, config.rect_width as f32) {
                 if baseline - metrics.ascent >= bottom {
@@ -403,15 +432,20 @@ impl Renderer {
                         &local,
                         color,
                         &mut loaded.bitmaps,
-                        &mut ink_extent,
-                        text_offset,
+                        &mut hits,
+                        &offsets[text_offset..=text_offset + line.len()],
+                        text_offset as u32,
                     );
                 }
                 baseline += line_height;
-                text_offset += line.len() as u32;
+                text_offset += line.len();
             }
             text_offset += 1; // paragraph separator
         }
+        hits.retain(|hit| hit.max[0] > 0);
+        let ink_extent = hits.iter().fold((1, 1), |(width, height), hit| {
+            (width.max(hit.max[0]), height.max(hit.max[1]))
+        });
         // Preserve the local origin, but avoid uploading/compositing unused
         // trailing paper-sized transparent margins for a short note.
         if ink_extent != image.dimensions() {
@@ -429,12 +463,18 @@ impl Renderer {
             image = RgbaImage::from_raw(ink_extent.0, ink_extent.1, pixels).unwrap();
         }
         let text = Arc::new(image);
+        let hits: Arc<[TextHit]> = hits.into();
         self.text = Some(CachedText {
             config: local,
             dimensions,
             image: Arc::clone(&text),
+            hits: Arc::clone(&hits),
         });
-        Ok(RenderLayers { background, text })
+        Ok(RenderLayers {
+            background,
+            text,
+            hits,
+        })
     }
 }
 
@@ -570,7 +610,8 @@ fn draw_line(
     config: &RenderConfig,
     color: [u8; 4],
     cache: &mut BitmapCache,
-    ink_extent: &mut (u32, u32),
+    hits: &mut Vec<TextHit>,
+    offsets: &[usize],
     text_offset: u32,
 ) {
     let px = config.font_size as f32 * 96.0 / 72.0;
@@ -590,8 +631,20 @@ fn draw_line(
         let extent = (length + inset as usize).div_ceil(density as usize) + pad as usize;
         (edge, extent, inset as f32)
     };
+    let first_hit = hits.len();
     for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
         let cluster = info.cluster as usize;
+        let start = offsets[cluster];
+        // Keep even blank clusters until the range ends have been resolved.
+        if hits.len() == first_hit || hits.last().unwrap().source.start != start {
+            hits.push(TextHit {
+                source: start..start,
+                line: first_hit,
+                min: [u32::MAX; 2],
+                max: [0; 2],
+            });
+        }
+        let hit = hits.last_mut().unwrap();
         if let Some(previous) = previous_cluster.filter(|&index| index != cluster) {
             pen += spacing.between(text, previous, cluster);
         }
@@ -666,12 +719,21 @@ fn draw_line(
                     if x < 0 || x >= image.width() as i32 {
                         continue;
                     }
-                    blend(image.get_pixel_mut(x as u32, y as u32), color, coverage);
-                    ink_extent.0 = ink_extent.0.max(x as u32 + 1);
-                    ink_extent.1 = ink_extent.1.max(y as u32 + 1);
+                    let (x, y) = (x as u32, y as u32);
+                    blend(image.get_pixel_mut(x, y), color, coverage);
+                    hit.min = [hit.min[0].min(x), hit.min[1].min(y)];
+                    hit.max = [hit.max[0].max(x + 1), hit.max[1].max(y + 1)];
                 }
             }
         }
+    }
+    // Shaping can produce several glyphs per cluster, ligatures or RTL order.
+    let line_hits = &mut hits[first_hit..];
+    line_hits.sort_unstable_by_key(|hit| hit.source.start);
+    let mut end = offsets[text.len()];
+    for hit in line_hits.iter_mut().rev() {
+        hit.source.end = end;
+        end = hit.source.start;
     }
 }
 
@@ -948,6 +1010,51 @@ mod tests {
                 .pixels()
                 .all(|pixel| *pixel == Rgba([255; 4]))
         );
+    }
+
+    #[test]
+    fn preview_hits_follow_original_graphemes_through_wrapping_and_clipping() {
+        let mut renderer = Renderer::default();
+        let mut config = RenderConfig {
+            text: "甲乙丙丁\r\n戊\t己\u{2028}a\u{301}冬".into(),
+            rect_width: 86,
+            rect_height: 240,
+            line_spacing: 1.0,
+            offset_x: 2,
+            jitter_x: 1,
+            jitter_y: 2,
+            size_jitter: 5,
+            stroke_jitter: 3,
+            ..sample()
+        };
+        let layers = renderer.render_layers(&config).unwrap();
+        let hits = &layers.hits;
+        let words: Vec<_> = hits
+            .iter()
+            .map(|hit| &config.text[hit.source.clone()])
+            .collect();
+        assert_eq!(
+            words,
+            ["甲", "乙", "丙", "丁", "戊", "己", "a\u{301}", "冬"]
+        );
+        assert_ne!(hits[0].line, hits[3].line);
+        for hit in hits.iter() {
+            assert!(hit.min[0] < hit.max[0] && hit.max[0] <= config.rect_width);
+            assert!(hit.min[1] < hit.max[1] && hit.max[1] <= config.rect_height);
+            assert!(
+                (hit.min[1]..hit.max[1])
+                    .any(|y| (hit.min[0]..hit.max[0]).any(|x| layers.text.get_pixel(x, y)[3] != 0))
+            );
+        }
+        config.x += 20;
+        let moved = renderer.render_layers(&config).unwrap();
+        assert!(Arc::ptr_eq(hits, &moved.hits));
+        config.rect_height = 35;
+        let clipped = renderer.render_layers(&config).unwrap();
+        assert!(clipped.hits.len() < hits.len());
+        assert!(clipped.hits.iter().all(|hit| hit.max[1] <= 35));
+        config.text.clear();
+        assert!(renderer.render_layers(&config).unwrap().hits.is_empty());
     }
 
     #[test]

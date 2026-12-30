@@ -11,7 +11,16 @@ from dataclasses import asdict, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
-from PyQt6.QtCore import QIODevice, QPointF, QRectF, QRegularExpression, QSaveFile, QSize, Qt
+from PyQt6.QtCore import (
+    QIODevice,
+    QPointF,
+    QRectF,
+    QRegularExpression,
+    QSaveFile,
+    QSize,
+    Qt,
+    QTextBoundaryFinder,
+)
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -333,15 +342,29 @@ def _vary_outline(path, em, strength, rng):
         path.setElementPositionAt(index, point.x + dx, point.y + dy)
 
 
-def _draw_run(painter, run, origin, block_start, config, visible):
+@dataclass
+class TextHit:
+    """Source cursor positions in UTF-16 and visible bounds in paper pixels."""
+
+    start: int
+    end: int
+    line: int
+    bounds: QRectF
+
+
+def _draw_run(painter, run, origin, block_start, config, visible, boxes):
     font = run.rawFont()
     single = QGlyphRun()
     single.setRawFont(font)
     single.setPositions([QPointF()])
-    ink = painter.pen().brush()
+    ink = painter.pen().brush() if painter is not None else None
     for glyph, position, index in zip(run.glyphIndexes(), run.positions(), run.stringIndexes()):
         anchor = origin + position
         if not visible.contains(anchor):
+            continue
+        bounds = font.boundingRect(glyph)
+        if painter is None:
+            boxes[index] = boxes.get(index, QRectF()).united(bounds.translated(anchor))
             continue
         # Qt reports UTF-16 cluster offsets. Repeated letters get distinct seeds,
         # combining marks share their base's variation, and wrapping stays stable.
@@ -349,25 +372,32 @@ def _draw_run(painter, run, origin, block_start, config, visible):
         scale = 1 + rng.uniform(-1, 1) * config.size_jitter / 100
         dx = rng.uniform(-1, 1) * config.jitter_x
         dy = rng.uniform(-1, 1) * config.jitter_y
-        center = font.boundingRect(glyph).center()
+        center = bounds.center()
         painter.save()
-        painter.translate(anchor + QPointF(dx, dy) + center * (1 - scale))
+        position = anchor + QPointF(dx, dy) + center * (1 - scale)
+        painter.translate(position)
         painter.scale(scale, scale)
         outline = font.pathForGlyph(glyph) if config.stroke_jitter else None
         if outline is not None and not outline.isEmpty():
             _vary_outline(outline, font.pixelSize(), config.stroke_jitter, rng)
             painter.fillPath(outline, ink)
+            if boxes is not None:
+                bounds = outline.boundingRect()
         else:
             # Also covers fonts with bitmap-only glyphs.
             single.setGlyphIndexes([glyph])
             painter.drawGlyphRun(QPointF(), single)
         painter.restore()
+        if boxes is not None:
+            rect = QRectF(position + bounds.topLeft() * scale, bounds.size() * scale)
+            boxes[index] = boxes.get(index, QRectF()).united(rect)
 
 
-def _draw_handwriting(painter, document, config, clip):
-    """Reuse Qt's shaping, fallback fonts, line breaks and baseline positions."""
-    painter.setPen(QColor(config.font_color))
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+def _layout_runs(painter, document, config, clip, hits):
+    """Use the same glyph positions for drawing and preview hit testing."""
+    if painter is not None:
+        painter.setPen(QColor(config.font_color))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     retrieve = QTextLayout.GlyphRunRetrievalFlag.RetrieveAll
     margin = 2 * config.font_size * 96 / 72 + max(config.jitter_x, config.jitter_y)
     visible = clip.adjusted(-margin, -margin, margin, margin)
@@ -379,6 +409,11 @@ def _draw_handwriting(painter, document, config, clip):
         if bounds.bottom() >= visible.top():
             layout = block.layout()
             origin = layout.position()
+            if hits is not None:
+                finder = QTextBoundaryFinder(
+                    QTextBoundaryFinder.BoundaryType.Grapheme, block.text()
+                )
+                offset = QPointF(config.x + config.offset_x, config.y + config.offset_y)
             for i in range(layout.lineCount()):
                 line = layout.lineAt(i)
                 baseline = origin.y() + line.y() + line.ascent()
@@ -386,12 +421,30 @@ def _draw_handwriting(painter, document, config, clip):
                     return
                 if baseline < visible.top():
                     continue
+                boxes = {} if hits is not None else None
                 for run in line.glyphRuns(line.textStart(), line.textLength(), retrieve):
-                    _draw_run(painter, run, origin, block.position(), config, visible)
+                    _draw_run(painter, run, origin, block.position(), config, visible, boxes)
+                if boxes:
+                    line_start = block.position() + line.textStart()
+                    for index, box in sorted(boxes.items()):
+                        rect = box.intersected(clip)
+                        if rect.isEmpty():
+                            continue
+                        finder.setPosition(index)
+                        if not finder.isAtBoundary():
+                            finder.toPreviousBoundary()
+                        start = block.position() + finder.position()
+                        end = block.position() + finder.toNextBoundary()
+                        if end <= start:
+                            continue
+                        if hits and hits[-1].start == start:
+                            hits[-1].bounds = hits[-1].bounds.united(rect.translated(offset))
+                        else:
+                            hits.append(TextHit(start, end, line_start, rect.translated(offset)))
         block = block.next()
 
 
-def render_image(config):
+def render_image(config, *, hits=None):
     """Render literal text clipped to its rectangle, retaining the background size."""
     _validate(config)
     image, _ = background_page(config)
@@ -407,15 +460,18 @@ def render_image(config):
         painter.setClipRect(clip)
         painter.translate(config.offset_x, config.offset_y)
         clip.translate(-config.offset_x, -config.offset_y)
-        if config.size_jitter or config.jitter_x or config.jitter_y or config.stroke_jitter:
+        varied = config.size_jitter or config.jitter_x or config.jitter_y or config.stroke_jitter
+        if not varied:
+            document.drawContents(painter, clip)
+        if hits is not None:
+            hits.clear()
+        if varied or hits is not None:
             page = QRectF(image.rect()).translated(
                 -config.x - config.offset_x, -config.y - config.offset_y
             )
             visible = clip.intersected(page)
             if not visible.isEmpty():
-                _draw_handwriting(painter, document, config, visible)
-        else:
-            document.drawContents(painter, clip)
+                _layout_runs(painter if varied else None, document, config, visible, hits)
     finally:
         painter.end()
     return image

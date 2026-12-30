@@ -11,9 +11,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QImage, QWheelEvent
-from PyQt6.QtWidgets import QApplication, QGraphicsTextItem, QMessageBox
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QGraphicsTextItem, QMessageBox, QPushButton, QTextEdit
 
 from main import HandFontWindow
 from rendering import ROOT, RenderConfig, load_preset, render_image, save_preset
@@ -55,6 +56,97 @@ class GUITests(unittest.TestCase):
             actual.constBits().asstring(actual.sizeInBytes()),
             expected.constBits().asstring(expected.sizeInBytes()),
         )
+
+    def edit_preview(self, start, end, action, values=()):
+        view = self.window.view
+        selected = []
+
+        def respond():
+            dialog = self.app.activeModalWidget()
+            if dialog is None:
+                return
+            try:
+                fields = dialog.findChildren(QTextEdit)
+                selected.extend(field.toPlainText() for field in fields)
+                for field, value in zip(fields, values):
+                    field.selectAll()
+                    field.insertPlainText(value)
+                for button in dialog.findChildren(QPushButton):
+                    if button.text() == action:
+                        button.click()
+                        return
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        first = view.mapFromScene(view.hits[start].bounds.center())
+        last = view.mapFromScene(view.hits[end].bounds.center())
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(respond)
+        timer.start(30)
+        if first == last:
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+        else:
+            QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=first)
+            QTest.mouseMove(view.viewport(), last)
+            QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=last)
+        timer.stop()
+        self.assertFalse(view.selected)
+        return selected
+
+    def test_preview_click_and_delete_use_utf16_graphemes_and_cancel_keeps_text(self):
+        self.window.show()
+        self.app.processEvents()
+        config = replace(
+            self.config, text="😀a\u0301千笔", offset_x=14, offset_y=5, **self.window.VARIATION
+        )
+        self.window.use_config(config)
+        view = self.window.view
+        view.set_zoom(1.5)
+        index = next(i for i, hit in enumerate(view.hits) if hit.start == 2)
+        self.assertEqual(self.edit_preview(index, index, "取消", ["新"]), ["a\u0301"])
+        self.assertEqual(self.window.current_config(), config)
+        self.assertEqual(self.edit_preview(index, index, "删除所选"), ["a\u0301"])
+        self.assertEqual(self.window.current_config().text, "😀千笔")
+        self.assertEqual(self.edit_preview(-1, -1, "应用", ["字"]), ["笔"])
+        self.assertEqual(self.window.current_config().text, "😀千字")
+        self.window.text_edit.undo()
+        self.assertFalse(view.hits)
+        self.assertEqual(self.window.current_config().text, "😀千笔")
+
+    def test_preview_box_preserves_margins_exports_and_undoes_in_one_step(self):
+        self.window.show()
+        self.app.processEvents()
+        config = replace(self.config, text="甲乙丙丁\n春夏秋冬", font_spacing=0.2)
+        self.window.use_config(config)
+        self.window.view.set_zoom(1.25)
+        self.assertEqual(self.edit_preview(6, 1, "应用", ["新", "长夏"]), ["乙丙", "夏秋"])
+        edited = replace(config, text="甲新丁\n春长夏冬")
+        self.assertEqual(self.window.current_config(), edited)
+        self.assert_image_equal(self.window.image, render_image(edited))
+        output = self.directory / "selection.png"
+        with patch("main.QFileDialog.getSaveFileName", return_value=(str(output), "PNG (*.png)")):
+            self.window.export_image()
+        self.assert_image_equal(QImage(str(output)), render_image(edited))
+        self.window.text_edit.undo()
+        self.assertEqual(self.window.current_config(), config)
+
+    def test_preview_move_mode_updates_coordinates_then_returns_to_selection(self):
+        self.window.show()
+        self.app.processEvents()
+        view = self.window.view
+        view.set_zoom(1)
+        self.window.move_button.click()
+        start = view.mapFromScene(view.hits[0].bounds.center())
+        end = start + QPoint(17, 22)
+        QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(view.viewport(), end)
+        QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
+        self.assertEqual(self.window.current_config(), replace(self.config, x=27, y=32))
+        self.window.select_button.click()
+        self.assertEqual(self.edit_preview(0, 0, "应用", ["您"]), ["你"])
+        self.assertTrue(self.window.current_config().text.startswith("您好"))
 
     def test_export_uses_page_size_excludes_measurements_and_overwrites(self):
         self.assertEqual(self.window.view.sceneRect(), QRectF(0, 0, 360, 240))

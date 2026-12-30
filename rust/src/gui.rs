@@ -1,4 +1,5 @@
 //! Native editor. Only the shared renderer creates pixels for preview and export.
+mod selection;
 use crate::{assets, rendering};
 use eframe::egui::{self, Color32, FontFamily, RichText, Vec2};
 use image::RgbaImage;
@@ -20,8 +21,14 @@ const TAGLINE: &str = "一字千面，笔笔不同。";
 const SAMPLE: &str =
     "把一颗星，藏进字里行间。\n\n愿每一句未曾说出口的话，\n都能在纸上，找到温柔的回响。";
 
+struct Preview {
+    background: PreviewLayer,
+    text: PreviewLayer,
+    hits: Arc<[rendering::TextHit]>,
+}
+
 enum WorkerResult {
-    Preview(u64, Result<(PreviewLayer, PreviewLayer), String>),
+    Preview(u64, Result<Preview, String>),
     Export(Result<PathBuf, String>),
     CopyImage(Result<RgbaImage, String>),
 }
@@ -190,6 +197,8 @@ struct Editor {
     logo: egui::TextureHandle,
     background_texture: Option<LayerTexture>,
     text_texture: Option<LayerTexture>,
+    hits: Arc<[rendering::TextHit]>,
+    selection: selection::Selection,
     text_drag: Option<TextDrag>,
     pan_drag: bool,
     image_size: Vec2,
@@ -234,11 +243,10 @@ impl Editor {
                 }
                 let result = renderer
                     .render_layers(&request.1)
-                    .map(|layers| {
-                        (
-                            prepare_layer(layers.background, &mut background),
-                            prepare_layer(layers.text, &mut text),
-                        )
+                    .map(|layers| Preview {
+                        background: prepare_layer(layers.background, &mut background),
+                        text: prepare_layer(layers.text, &mut text),
+                        hits: layers.hits,
                     })
                     .map_err(|e| e.to_string());
                 if worker_tx
@@ -293,6 +301,8 @@ impl Editor {
             ),
             background_texture: None,
             text_texture: None,
+            hits: Arc::default(),
+            selection: selection::Selection::default(),
             text_drag: None,
             pan_drag: false,
             image_size: Vec2::ZERO,
@@ -348,7 +358,12 @@ impl Editor {
             match result {
                 WorkerResult::Preview(revision, result) if revision >= self.rendered => {
                     match result {
-                        Ok((background, text)) => {
+                        Ok(Preview {
+                            background,
+                            text,
+                            hits,
+                        }) => {
+                            self.hits = hits;
                             if self.image_size != background.size {
                                 self.measurement = None;
                                 self.measurement_start = None;
@@ -359,7 +374,7 @@ impl Editor {
                             update_texture(ctx, &mut self.text_texture, "handwriting", text);
                             self.rendered = revision;
                             self.status = if revision == self.revision {
-                                "已更新预览 · 拖动文字可调整位置"
+                                "预览已更新"
                             } else {
                                 "正在更新预览…"
                             }
@@ -481,6 +496,7 @@ impl Editor {
     }
 
     fn reset_paper_view(&mut self, page_count: Option<u32>) {
+        self.selection.clear();
         self.pdf_page_count = page_count;
         self.text_drag = None;
         self.pan_drag = false;
@@ -694,6 +710,7 @@ impl Editor {
         ui.add_sized(
             [ui.available_width(), height],
             egui::TextEdit::multiline(&mut self.config.text)
+                .id(selection::content_id())
                 .font(egui::TextStyle::Body)
                 .hint_text("在这里输入文字…")
                 .char_limit(100_000)
@@ -754,9 +771,11 @@ impl Editor {
         ui.add_space(20.0);
         label(ui, "文字的位置与范围", self.dark_mode);
         ui.label(
-            RichText::new("拖动文字可移动整个区域。横移、纵移可在框内微调文字。")
-                .small()
-                .color(muted_color(self.dark_mode)),
+            RichText::new(
+                "切到「移动」后拖动文字区域，或按住 Alt 拖动。横移、纵移可在框内微调文字。",
+            )
+            .small()
+            .color(muted_color(self.dark_mode)),
         );
         egui::Grid::new("region")
             .num_columns(2)
@@ -1034,11 +1053,22 @@ impl Editor {
                         }
                     });
                 });
-                ui.label(
-                    RichText::new("拖动文字定位 · 空格＋拖动 / 中键移动纸张")
-                        .small()
-                        .color(muted_color(self.dark_mode)),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.selection.move_mode, false, "选字")
+                        .on_hover_text("单击选字，拖动框选");
+                    ui.selectable_value(&mut self.selection.move_mode, true, "移动")
+                        .on_hover_text("拖动整个文字区域");
+                    let hint = if self.selection.move_mode {
+                        "拖动文字定位 · 空格＋拖动平移纸张"
+                    } else {
+                        "单击选字，拖动框选 · Alt＋拖动定位 · 空格＋拖动平移"
+                    };
+                    ui.label(
+                        RichText::new(hint)
+                            .small()
+                            .color(muted_color(self.dark_mode)),
+                    );
+                });
                 ui.add_space(8.0);
                 let (canvas, response) = ui.allocate_exact_size(
                     ui.available_size().max(Vec2::splat(1.0)),
@@ -1051,7 +1081,8 @@ impl Editor {
                         .clamp(0.01, 2.0);
                     self.pan = Vec2::ZERO;
                 }
-                if response.hovered() && self.text_drag.is_none() {
+                if response.hovered() && self.text_drag.is_none() && self.selection.start.is_none()
+                {
                     let (scroll, zoom_delta, command) =
                         ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.command));
                     if (zoom_delta - 1.0).abs() > 0.001 || (command && scroll.y != 0.0) {
@@ -1088,18 +1119,42 @@ impl Editor {
                     .intersect(rect)
                     .intersect(canvas);
                     let space = ui.input(|i| i.key_down(egui::Key::Space));
+                    let moving = self.selection.move_mode || ui.input(|i| i.modifiers.alt);
+                    // Ignore clicks against a previous text layer, including the
+                    // frame in which the user types or changes the layout.
+                    let current =
+                        self.rendered == self.revision && self.config == self.observed_config;
+                    if !current {
+                        self.selection.clear();
+                    }
                     // Capture on press: a quick move + release may arrive in one frame,
                     // before click_and_drag ever emits drag_started.
-                    if response.is_pointer_button_down_on()
-                        && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+                    if !self.selection.editing()
+                        && (response.is_pointer_button_down_on()
+                            || response.hovered()
+                            || response.clicked())
                     {
-                        if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
-                            self.pan_drag = space || !region.contains(start);
-                            self.text_drag = (!self.pan_drag).then_some(TextDrag {
+                        if let Some(start) = ui.input(|i| {
+                            i.events.iter().find_map(|event| match event {
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    ..
+                                } if canvas.contains(*pos) => Some(*pos),
+                                _ => None,
+                            })
+                        }) {
+                            self.pan_drag = space
+                                || !rect.contains(start)
+                                || (moving && !region.contains(start));
+                            self.text_drag = (moving && !self.pan_drag).then_some(TextDrag {
                                 pointer: start,
                                 origin: [self.config.x, self.config.y],
                                 zoom: self.zoom,
                             });
+                            self.selection.start =
+                                (current && !moving && !self.pan_drag).then_some(start);
                         }
                     }
                     if let Some(drag) = self.text_drag {
@@ -1131,6 +1186,8 @@ impl Editor {
                         response.hover_pos().is_some_and(|p| region.contains(p)) && !space;
                     if moving_text {
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if self.selection.start.is_some() || (hovering_text && !moving) {
+                        ctx.set_cursor_icon(egui::CursorIcon::Text);
                     } else if hovering_text || (response.hovered() && space) {
                         ctx.set_cursor_icon(egui::CursorIcon::Grab);
                     }
@@ -1178,6 +1235,13 @@ impl Editor {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                        self.selection.paint(
+                            &painter.with_clip_rect(rect.intersect(canvas)),
+                            &self.hits,
+                            text_rect.min,
+                            self.zoom,
+                            &self.config.text,
+                        );
                     }
                     painter.rect_stroke(
                         rect,
@@ -1185,7 +1249,7 @@ impl Editor {
                         egui::Stroke::new(1.0_f32, Color32::from_black_alpha(22)),
                         egui::StrokeKind::Inside,
                     );
-                    if self.show_boundary || hovering_text || moving_text {
+                    if self.show_boundary || (hovering_text && moving) || moving_text {
                         let region = egui::Rect::from_min_size(
                             rect.min
                                 + egui::vec2(self.config.x as f32, self.config.y as f32)
@@ -1276,7 +1340,9 @@ impl Editor {
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
-        self.shortcuts(ctx);
+        if !self.selection.editing() {
+            self.shortcuts(ctx);
+        }
         self.header(ctx);
         egui::TopBottomPanel::bottom("status")
             .frame(
@@ -1310,6 +1376,8 @@ impl eframe::App for Editor {
             });
         self.controls(ctx);
         self.preview(ctx);
+        self.selection
+            .show_editor(ctx, &mut self.config.text, self.dark_mode);
         // Process the action after TextEdit consumes this frame's input, including a final keystroke.
         match self.action.take() {
             Some(Action::OpenPreset) => self.open_preset(),

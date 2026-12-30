@@ -75,6 +75,39 @@ class RenderingTests(unittest.TestCase):
             render_image(replace(self.config, text="")).pixelColor(20, 20), QColor("white")
         )
 
+    def test_preview_hits_follow_wrapped_ink_with_and_without_variation(self):
+        for jitter in (0, 3):
+            config = replace(
+                self.config,
+                text="甲乙丙丁戊己",
+                font_size=22,
+                font_spacing=0.1,
+                rect_width=75,
+                rect_height=162,
+                offset_x=3,
+                jitter_y=jitter,
+                size_jitter=jitter,
+                stroke_jitter=jitter,
+            )
+            hits = []
+            image = render_image(config, hits=hits)
+            self.assertEqual(image, render_image(config))
+            self.assertEqual([hit.start for hit in hits], list(range(6)))
+            self.assertEqual([hit.line for hit in hits], [0, 0, 2, 2, 4, 4])
+            for hit in hits:
+                box = hit.bounds.toAlignedRect()
+                self.assertTrue(
+                    any(
+                        image.pixelColor(x, y) != QColor("white")
+                        for y in range(box.top(), box.bottom() + 1)
+                        for x in range(box.left(), box.right() + 1)
+                    )
+                )
+            render_image(replace(config, rect_height=36), hits=hits)
+            self.assertEqual([hit.start for hit in hits], [0, 1])
+            render_image(replace(config, text=""), hits=hits)
+            self.assertEqual(hits, [])
+
     def test_repeated_characters_vary_in_shape_and_reproduce_with_seed(self):
         # With fixed 48 px advances, a change inside the individual ink bounds
         # cannot be explained by translating the entire character.

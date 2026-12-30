@@ -4,10 +4,21 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PyQt6.QtCore import QPoint, QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -38,6 +49,7 @@ from PyQt6.QtWidgets import (
 from rendering import (
     MAX_DIMENSION,
     MAX_PIXELS,
+    MAX_TEXT_LENGTH,
     RenderConfig,
     background_page,
     list_assets,
@@ -130,6 +142,8 @@ class ImageCreator(QDialog):
 
 class GraphicsView(QGraphicsView):
     zoom_changed = pyqtSignal(float)
+    selection_ready = pyqtSignal(list)
+    move_text = pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -149,6 +163,13 @@ class GraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.origin = None
         self.drawing_rect = None
+        self.hits = []
+        self.selected = []
+        self.selection_start = None
+        self.drag_offset = None
+        self.marquee = QRectF()
+        self.move_mode = False
+        self.space_down = False
         self.auto_fit = True
         self.region = self.scene().addRect(QRectF())
         pen = QPen(QColor("#9679d0"), 1, Qt.PenStyle.DashLine)
@@ -158,9 +179,92 @@ class GraphicsView(QGraphicsView):
         self.region.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.region.hide()
 
-    def set_image(self, image):
+    def set_image(self, image, hits):
+        self.clear_selection()
+        self.hits = hits
         self.page.setPixmap(QPixmap.fromImage(image))
         self.setSceneRect(QRectF(image.rect()))
+
+    def invalidate_hits(self):
+        self.hits = []
+        self.clear_selection()
+
+    def clear_selection(self):
+        self.selection_start = self.drag_offset = None
+        self.selected = []
+        self.marquee = QRectF()
+        self.viewport().update()
+
+    def set_move_mode(self, enabled):
+        self.move_mode = enabled
+        self.update_cursor()
+
+    def update_cursor(self):
+        hand = self.move_mode or self.space_down
+        self.viewport().setCursor(
+            Qt.CursorShape.OpenHandCursor if hand else Qt.CursorShape.CrossCursor
+        )
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.clear_selection()
+        elif event.key() == Qt.Key.Key_Space:
+            self.space_down = True
+            self.update_cursor()
+        else:
+            super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.space_down = False
+            self.update_cursor()
+        else:
+            super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.space_down = False
+        if self.selection_start is not None or self.drag_offset is not None:
+            self.clear_selection()
+        self.update_cursor()
+        super().focusOutEvent(event)
+
+    def select_to(self, point):
+        zoom = self.transform().m11()
+        delta = point - self.selection_start
+        tolerance = 3 / zoom
+        if delta.x() ** 2 + delta.y() ** 2 < tolerance**2:
+            self.marquee = QRectF()
+
+            def distance(hit):
+                box = hit.bounds
+                dx = max(box.left() - point.x(), point.x() - box.right(), 0)
+                dy = max(box.top() - point.y(), point.y() - box.bottom(), 0)
+                center = box.center() - point
+                return dx**2 + dy**2, center.x() ** 2 + center.y() ** 2
+
+            nearest = min(self.hits, key=distance, default=None)
+            self.selected = [nearest] if nearest and distance(nearest)[0] <= tolerance**2 else []
+        else:
+            self.marquee = QRectF(self.selection_start, point).normalized()
+            pad = 0.5 / zoom
+            area = self.marquee.adjusted(-pad, -pad, pad, pad)
+            self.selected = [hit for hit in self.hits if area.intersects(hit.bounds)]
+        self.viewport().update()
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        if self.marquee.isNull() and not self.selected:
+            return
+        pen = QPen(QColor("#7653bf"), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(QColor(118, 83, 191, 24))
+        if not self.marquee.isNull():
+            painter.drawRect(self.marquee)
+        painter.setBrush(QColor(118, 83, 191, 66))
+        pad = 1.5 / self.transform().m11()
+        for hit in self.selected:
+            painter.drawRect(hit.bounds.adjusted(-pad, -pad, pad, pad))
 
     def fit_page(self):
         if not self.page.pixmap().isNull():
@@ -190,6 +294,18 @@ class GraphicsView(QGraphicsView):
             super().wheelEvent(event)
 
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not self.space_down:
+            point = self.mapToScene(event.pos())
+            move = self.move_mode or event.modifiers() & Qt.KeyboardModifier.AltModifier
+            if move and self.region.rect().contains(point) and self.sceneRect().contains(point):
+                self.drag_offset = point - self.region.rect().topLeft()
+                event.accept()
+                return
+            if not move and self.hits and self.sceneRect().contains(point):
+                self.selection_start = point
+                self.select_to(point)
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.RightButton:
             self.origin = self.mapToScene(event.pos())
             self.drawing_rect = self.scene().addRect(QRectF(self.origin, self.origin))
@@ -199,7 +315,13 @@ class GraphicsView(QGraphicsView):
             super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.origin is not None and self.drawing_rect is not None:
+        if self.selection_start is not None:
+            self.select_to(self.mapToScene(event.pos()))
+        elif self.drag_offset is not None:
+            self.marquee = self.region.rect()
+            self.marquee.moveTopLeft(self.mapToScene(event.pos()) - self.drag_offset)
+            self.viewport().update()
+        elif self.origin is not None and self.drawing_rect is not None:
             self.drawing_rect.setRect(
                 QRectF(self.origin, self.mapToScene(event.pos())).normalized()
             )
@@ -207,6 +329,20 @@ class GraphicsView(QGraphicsView):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self.drag_offset is not None:
+                position = self.mapToScene(event.pos()) - self.drag_offset
+                self.clear_selection()
+                self.move_text.emit(round(position.x()), round(position.y()))
+                return
+            if self.selection_start is not None:
+                self.select_to(self.mapToScene(event.pos()))
+                self.selection_start = None
+                self.marquee = QRectF()
+                if self.selected:
+                    self.selection_ready.emit(self.selected)
+                self.clear_selection()
+                return
         if event.button() == Qt.MouseButton.RightButton and self.drawing_rect is not None:
             rect = QRectF(self.origin, self.mapToScene(event.pos())).normalized()
             self.drawing_rect.setRect(rect)
@@ -220,6 +356,7 @@ class GraphicsView(QGraphicsView):
             event.accept()
         else:
             super().mouseReleaseEvent(event)
+            self.update_cursor()
 
     def mouseDoubleClickEvent(self, event):
         item = self.itemAt(event.pos())
@@ -262,6 +399,8 @@ class HandFontWindow(QMainWindow):
         self.render_timer.setInterval(120)
         self.render_timer.timeout.connect(self.update_preview)
         self.view = GraphicsView(self)
+        self.view.selection_ready.connect(self.edit_selection)
+        self.view.move_text.connect(self.move_text)
         self.controls = {}
         self.sliders = {}
         self.assets = list_assets()
@@ -496,6 +635,16 @@ class HandFontWindow(QMainWindow):
         canvas.setSpacing(12)
         preview_title = QHBoxLayout()
         preview_title.addWidget(self.label("画布预览", "sectionTitle"))
+        modes = QButtonGroup(self)
+        self.select_button = self.button("选字", None, "单击选字，拖动框选")
+        self.move_button = self.button("移动", None, "拖动文字区域，或按住 Alt 拖动")
+        for button in (self.select_button, self.move_button):
+            button.setCheckable(True)
+            modes.addButton(button)
+            preview_title.addWidget(button)
+        self.move_button.toggled.connect(self.view.set_move_mode)
+        self.select_button.setChecked(True)
+        self.view.update_cursor()
         preview_title.addStretch()
         self.canvas_size = self.label("", "badge")
         preview_title.addWidget(self.canvas_size)
@@ -527,7 +676,10 @@ class HandFontWindow(QMainWindow):
         canvas.addLayout(toolbar)
         canvas.addWidget(self.view, 1)
         modifier = "⌘" if sys.platform == "darwin" else "Ctrl"
-        guide = self.label(f"拖动画布平移  ·  {modifier} + 滚轮缩放  ·  右键拖动测量", "hint")
+        guide = self.label(
+            f"单击选字，拖动框选  ·  空格 + 拖动平移  ·  {modifier} + 滚轮缩放  ·  右键拖动测量",
+            "hint",
+        )
         guide.setWordWrap(True)
         canvas.addWidget(guide)
         self.splitter.addWidget(preview)
@@ -739,26 +891,137 @@ class HandFontWindow(QMainWindow):
             **{key: control.value() for key, control in self.controls.items()},
         )
 
+    def move_text(self, x, y):
+        self.controls["x"].setValue(x)
+        self.controls["y"].setValue(y)
+        self.update_preview()
+
+    def edit_selection(self, hits):
+        # Both the preview and QTextCursor use UTF-16 offsets. Preserve unselected
+        # text between rows even when the source has no explicit line break.
+        document = self.text_edit.document()
+        cursor = QTextCursor(document)
+        ranges = []
+        previous_line = None
+        for hit in hits:
+            if previous_line == hit.line:
+                start, end = ranges[-1]
+                cursor.setPosition(end)
+                cursor.setPosition(hit.start, QTextCursor.MoveMode.KeepAnchor)
+                if not cursor.selectedText().strip(" \t　"):
+                    ranges[-1] = (start, hit.end)
+                    continue
+            previous_line = hit.line
+            ranges.append((hit.start, hit.end))
+
+        values = []
+        for start, end in ranges:
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            values.append(cursor.selectedText())
+        replacements = self.ask_replacements(values, len(hits))
+        if replacements is None or replacements == values:
+            return
+        cursor.beginEditBlock()
+        for (start, end), replacement in reversed(list(zip(ranges, replacements))):
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            if replacement != cursor.selectedText():
+                cursor.insertText(replacement)
+        cursor.endEditBlock()
+        cursor.clearSelection()
+        self.text_edit.setTextCursor(cursor)
+        self.text_edit.setFocus()
+        self.update_preview()
+
+    def ask_replacements(self, values, count):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"编辑所选文字 · 已选 {count} 字")
+        layout = QVBoxLayout(dialog)
+        if len(values) > 1:
+            layout.addWidget(self.label("每个输入框对应一段选中文字", "hint"))
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        form = QVBoxLayout(body)
+        form.setContentsMargins(0, 0, 0, 0)
+        fields = []
+        remaining = len(self.text_edit.toPlainText()) - sum(map(len, values))
+        for value in values:
+            field = QTextEdit()
+            field.setAcceptRichText(False)
+            field.setTabChangesFocus(True)
+            field.setAccessibleName(f"所选文字 {len(fields) + 1}")
+            field.setPlaceholderText("输入替换内容，留空即删除")
+            field.setPlainText(value)
+            field.setMinimumHeight(64)
+            form.addWidget(field)
+            fields.append(field)
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+        error = self.label("正文最多 10 万字", "hint")
+        error.hide()
+        layout.addWidget(error)
+        actions = QHBoxLayout()
+        delete_all = 2
+        delete = self.button("删除所选", lambda: dialog.done(delete_all))
+        actions.addWidget(delete)
+        actions.addStretch()
+        actions.addWidget(self.button("取消", dialog.reject))
+        apply = self.button("应用", dialog.accept)
+        apply.setObjectName("primary")
+        apply.setDefault(True)
+        actions.addWidget(apply)
+        layout.addLayout(actions)
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            shortcut = QShortcut(QKeySequence(Qt.KeyboardModifier.ControlModifier | key), dialog)
+            shortcut.activated.connect(apply.click)
+
+        def validate():
+            length = remaining + sum(len(field.toPlainText()) for field in fields)
+            apply.setEnabled(length <= MAX_TEXT_LENGTH)
+            error.setVisible(length > MAX_TEXT_LENGTH)
+
+        for field in fields:
+            field.textChanged.connect(validate)
+        fields[0].selectAll()
+        fields[0].setFocus()
+        dialog.resize(332, min(180 + 80 * (len(fields) - 1), self.height() - 160))
+        dialog.move(self.mapToGlobal(QPoint(20, (self.height() - dialog.height()) // 2)))
+        try:
+            result = dialog.exec()
+            if result == delete_all:
+                return [""] * len(fields)
+            if result == QDialog.DialogCode.Accepted:
+                return [field.toPlainText() for field in fields]
+            return None
+        finally:
+            dialog.deleteLater()
+
     def schedule_preview(self, *_):
         if not self._loading:
+            self.view.invalidate_hits()
             self.render_timer.start()
 
     def update_preview(self):
         self.render_timer.stop()
+        hits = []
         try:
             config = self.current_config()
-            image = render_image(config)
+            image = render_image(config, hits=hits)
             self.update_paper(config)
         except (OSError, ValueError) as exc:
+            self.view.invalidate_hits()
             self.statusBar().showMessage(f"预览失败：{exc}")
             return False
-        self.show_preview(config, image)
+        self.show_preview(config, image, hits)
         return True
 
-    def show_preview(self, config, image):
+    def show_preview(self, config, image, hits):
         resize = self.image is not None and self.image.size() != image.size()
         self.config, self.image = config, image
-        self.view.set_image(image)
+        self.view.set_image(image, hits)
         if resize and self.view.auto_fit:
             self.view.fit_page()
         self.view.region.setRect(config.x, config.y, config.rect_width, config.rect_height)
@@ -773,8 +1036,9 @@ class HandFontWindow(QMainWindow):
         self.statusBar().showMessage("就绪 · 预览已更新")
 
     def use_config(self, config):
+        hits = []
         try:
-            image = render_image(config)
+            image = render_image(config, hits=hits)
             self.update_paper(config)
         except (OSError, ValueError) as exc:
             with QSignalBlocker(self.paper_combo):
@@ -785,7 +1049,7 @@ class HandFontWindow(QMainWindow):
         self.render_timer.stop()
         current = self.current_config()
         if current == config:
-            self.show_preview(config, image)
+            self.show_preview(config, image, hits)
         else:
             self.update_preview()
         self.view.fit_page()
